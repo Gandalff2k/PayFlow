@@ -1,0 +1,8 @@
+.git
+.github
+docs
+deploy/compose
+bin
+*.md
+.env
+.env.*
