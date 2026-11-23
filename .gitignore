@@ -1,0 +1,15 @@
+# Personal working notes (kept local for now)
+DECISIONS.md
+docs/diagrams/
+
+
+# Go
+/bin/
+*.test
+*.out
+coverage.*
+
+# Env
+.env
+.env.*
+!.env.example
