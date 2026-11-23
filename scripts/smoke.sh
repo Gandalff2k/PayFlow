@@ -24,7 +24,9 @@ for r in "${replicas[@]}"; do
   name=${r%%:*}; port=${r##*:}
   wait_ready "$port"
   curl -fsS "http://localhost:${port}/healthz" >/dev/null
-  curl -fsS "http://localhost:${port}/metrics" | grep -q '^go_goroutines'
+  # Read the whole body first: `curl | grep -q` fails under pipefail when grep exits early.
+  metrics=$(curl -fsS "http://localhost:${port}/metrics")
+  grep -q '^go_goroutines' <<<"$metrics"
   echo "ok: ${name} ready, healthz and metrics served"
 done
 
@@ -58,7 +60,8 @@ if [[ "$code" != "0" ]]; then
   "${compose[@]}" logs payments-1 >&2
   exit 1
 fi
-"${compose[@]}" logs payments-1 | grep -q '"msg":"stopped"'
+logs=$("${compose[@]}" logs payments-1)
+grep -q '"msg":"stopped"' <<<"$logs"
 echo "ok: payments-1 stopped cleanly on SIGTERM"
 
 curl -fsS "http://localhost:18082/readyz" >/dev/null
