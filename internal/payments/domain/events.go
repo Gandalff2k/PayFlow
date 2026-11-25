@@ -1,0 +1,122 @@
+package domain
+
+import (
+	"encoding/json"
+	"fmt"
+
+	"github.com/google/uuid"
+
+	"github.com/Gandalff2k/PayFlow/internal/platform/money"
+)
+
+type Event interface {
+	EventType() string
+}
+
+type PaymentCreated struct {
+	PaymentID   uuid.UUID    `json:"payment_id"`
+	MerchantID  string       `json:"merchant_id"`
+	Amount      money.Amount `json:"amount"`
+	CardToken   string       `json:"card_token"`
+	Description string       `json:"description,omitempty"`
+}
+
+type AttemptStarted struct {
+	AttemptID uuid.UUID `json:"attempt_id"`
+	Bank      string    `json:"bank"`
+}
+
+type AttemptApproved struct {
+	AttemptID uuid.UUID `json:"attempt_id"`
+	BankRef   string    `json:"bank_ref"`
+}
+
+type AttemptDeclined struct {
+	AttemptID uuid.UUID `json:"attempt_id"`
+	Decline   Decline   `json:"decline"`
+}
+
+type AttemptTimedOut struct {
+	AttemptID uuid.UUID `json:"attempt_id"`
+}
+
+type PaymentCaptured struct {
+	Amount money.Amount `json:"amount"`
+	Fee    money.Amount `json:"fee"`
+}
+
+type PaymentDeclined struct {
+	Decline Decline `json:"decline"`
+}
+
+type RefundStarted struct {
+	RefundID uuid.UUID    `json:"refund_id"`
+	Amount   money.Amount `json:"amount"`
+	Reason   string       `json:"reason,omitempty"`
+}
+
+type RefundCompleted struct {
+	RefundID uuid.UUID    `json:"refund_id"`
+	Amount   money.Amount `json:"amount"`
+	BankRef  string       `json:"bank_ref"`
+}
+
+type RefundFailed struct {
+	RefundID uuid.UUID `json:"refund_id"`
+	Code     string    `json:"code"`
+}
+
+func (PaymentCreated) EventType() string  { return "PaymentCreated" }
+func (AttemptStarted) EventType() string  { return "AttemptStarted" }
+func (AttemptApproved) EventType() string { return "AttemptApproved" }
+func (AttemptDeclined) EventType() string { return "AttemptDeclined" }
+func (AttemptTimedOut) EventType() string { return "AttemptTimedOut" }
+func (PaymentCaptured) EventType() string { return "PaymentCaptured" }
+func (PaymentDeclined) EventType() string { return "PaymentDeclined" }
+func (RefundStarted) EventType() string   { return "RefundStarted" }
+func (RefundCompleted) EventType() string { return "RefundCompleted" }
+func (RefundFailed) EventType() string    { return "RefundFailed" }
+
+// SchemaVersion of every payments domain event; bumped per type when a payload changes meaning.
+const SchemaVersion = 1
+
+func Encode(e Event) (string, []byte, error) {
+	b, err := json.Marshal(e)
+	if err != nil {
+		return "", nil, fmt.Errorf("encode %s: %w", e.EventType(), err)
+	}
+	return e.EventType(), b, nil
+}
+
+func Decode(eventType string, payload []byte) (Event, error) {
+	decode, ok := decoders[eventType]
+	if !ok {
+		return nil, fmt.Errorf("unknown event type %q", eventType)
+	}
+	e, err := decode(payload)
+	if err != nil {
+		return nil, fmt.Errorf("decode %s: %w", eventType, err)
+	}
+	return e, nil
+}
+
+var decoders = map[string]func([]byte) (Event, error){
+	PaymentCreated{}.EventType():  decodeAs[PaymentCreated],
+	AttemptStarted{}.EventType():  decodeAs[AttemptStarted],
+	AttemptApproved{}.EventType(): decodeAs[AttemptApproved],
+	AttemptDeclined{}.EventType(): decodeAs[AttemptDeclined],
+	AttemptTimedOut{}.EventType(): decodeAs[AttemptTimedOut],
+	PaymentCaptured{}.EventType(): decodeAs[PaymentCaptured],
+	PaymentDeclined{}.EventType(): decodeAs[PaymentDeclined],
+	RefundStarted{}.EventType():   decodeAs[RefundStarted],
+	RefundCompleted{}.EventType(): decodeAs[RefundCompleted],
+	RefundFailed{}.EventType():    decodeAs[RefundFailed],
+}
+
+func decodeAs[T Event](payload []byte) (Event, error) {
+	var v T
+	if err := json.Unmarshal(payload, &v); err != nil {
+		return nil, err
+	}
+	return v, nil
+}

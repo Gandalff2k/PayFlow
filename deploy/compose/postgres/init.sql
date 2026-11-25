@@ -1,4 +1,4 @@
--- One database per service (ADR 0003). Runs only when the volume is empty.
+-- One database per servicee. Runs only when the volume is empty.
 CREATE DATABASE payments;
 CREATE DATABASE vault;
 CREATE DATABASE antifraud;

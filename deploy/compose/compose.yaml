@@ -1,16 +1,44 @@
 name: payflow
 
+x-build: &build
+  context: ../..
+  dockerfile: deploy/docker/Dockerfile
+
+# App replicas reuse the image their migrate job builds, so each service is built once.
 x-payments: &payments
-  build:
-    context: ../..
-    dockerfile: deploy/docker/Dockerfile
-    args:
-      SERVICE: payments
   image: payflow/payments:dev
+  pull_policy: never
+  environment: &payments-env
+    HTTP_ADDR: ":8080"
+    LOG_LEVEL: info
+    SHUTDOWN_TIMEOUT: 25s
+    DATABASE_URL: postgres://payflow:payflow@postgres:5432/payments?sslmode=disable
+    KAFKA_BROKERS: kafka:9092
+    BANK_URL: http://bank-sim:8080
+  depends_on:
+    payments-migrate:
+      condition: service_completed_successfully
+    kafka-init:
+      condition: service_completed_successfully
+    bank-sim:
+      condition: service_started
+  stop_grace_period: 30s
+  restart: unless-stopped
+
+x-ledger: &ledger
+  image: payflow/ledger:dev
+  pull_policy: never
   environment:
     HTTP_ADDR: ":8080"
     LOG_LEVEL: info
     SHUTDOWN_TIMEOUT: 25s
+    DATABASE_URL: postgres://payflow:payflow@postgres:5432/ledger?sslmode=disable
+    KAFKA_BROKERS: kafka:9092
+  depends_on:
+    ledger-migrate:
+      condition: service_completed_successfully
+    kafka-init:
+      condition: service_completed_successfully
   stop_grace_period: 30s
   restart: unless-stopped
 
@@ -48,6 +76,7 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_NUM_PARTITIONS: 12
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
     ports:
       - "29092:29092"
     volumes:
@@ -108,6 +137,33 @@ services:
       - "4317:4317"
       - "4318:4318"
 
+  kafka-init:
+    image: apache/kafka:4.1.0
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -e
+        topics=/opt/kafka/bin/kafka-topics.sh
+        $$topics --bootstrap-server kafka:9092 --create --if-not-exists --topic payments.events \
+          --partitions 12 --config retention.ms=604800000
+        $$topics --bootstrap-server kafka:9092 --create --if-not-exists --topic payments.events.dlq.ledger \
+          --partitions 1 --config retention.ms=2592000000
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  payments-migrate:
+    build:
+      <<: *build
+      args:
+        SERVICE: payments
+    image: payflow/payments:dev
+    command: ["migrate"]
+    environment: *payments-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   payments-1:
     <<: *payments
     ports:
@@ -117,6 +173,60 @@ services:
     <<: *payments
     ports:
       - "18082:8080"
+
+  ledger-migrate:
+    build:
+      <<: *build
+      args:
+        SERVICE: ledger
+    image: payflow/ledger:dev
+    command: ["migrate"]
+    environment:
+      DATABASE_URL: postgres://payflow:payflow@postgres:5432/ledger?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  ledger-1:
+    <<: *ledger
+    ports:
+      - "18083:8080"
+
+  ledger-2:
+    <<: *ledger
+    ports:
+      - "18084:8080"
+
+  bank-sim:
+    build:
+      <<: *build
+      args:
+        SERVICE: bank-sim
+    image: payflow/bank-sim:dev
+    environment:
+      HTTP_ADDR: ":8080"
+      BANK_LATENCY: 150ms
+      BANK_SLOW_DELAY: 10s
+    ports:
+      - "18089:8080"
+    restart: unless-stopped
+
+  console:
+    build:
+      <<: *build
+      args:
+        SERVICE: console
+    image: payflow/console:dev
+    environment:
+      HTTP_ADDR: ":8080"
+      PAYMENTS_URL: http://payments-1:8080
+      LEDGER_URL: http://ledger-1:8080
+    ports:
+      - "18080:8080"
+    depends_on:
+      - payments-1
+      - ledger-1
+    restart: unless-stopped
 
 volumes:
   postgres-data:

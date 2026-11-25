@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
@@ -21,6 +22,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/Gandalff2k/PayFlow/internal/platform/config"
+	"github.com/Gandalff2k/PayFlow/internal/platform/db"
 	"github.com/Gandalff2k/PayFlow/internal/platform/httpx"
 	"github.com/Gandalff2k/PayFlow/internal/platform/logging"
 )
@@ -32,6 +34,19 @@ type Worker struct {
 	Run  func(ctx context.Context) error
 }
 
+type Env struct {
+	Log      *slog.Logger
+	Registry prometheus.Registerer
+}
+
+// Components are what a service builds in Init. Close runs after the workers have stopped.
+type Components struct {
+	Checks  []httpx.Check
+	Workers []Worker
+	Routes  func(mux *http.ServeMux)
+	Close   func()
+}
+
 // Options describe one service.
 type Options struct {
 	Name    string
@@ -39,6 +54,9 @@ type Options struct {
 	Workers []Worker
 	// Routes registers the service's own handlers and metrics.
 	Routes func(mux *http.ServeMux, reg prometheus.Registerer)
+	// Init connects the service's dependencies once logging and metrics exist (startup order:
+	// config, logger, dependencies, workers, HTTP).
+	Init func(ctx context.Context, env Env) (Components, error)
 
 	// Listener and LogOutput replace the defaults (HTTP_ADDR, stdout), mainly for tests.
 	Listener  net.Listener
@@ -89,13 +107,31 @@ func Run(ctx context.Context, opts Options) error {
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)
 
-	probes := httpx.NewProbes(opts.Checks...)
+	checks, workers := opts.Checks, opts.Workers
+	var built Components
+	if opts.Init != nil {
+		built, err = opts.Init(ctx, Env{Log: log, Registry: reg})
+		if err != nil {
+			log.Error("init failed", slog.Any("error", err))
+			return fmt.Errorf("init: %w", err)
+		}
+		if built.Close != nil {
+			defer built.Close()
+		}
+		checks = append(checks, built.Checks...)
+		workers = append(workers, built.Workers...)
+	}
+
+	probes := httpx.NewProbes(checks...)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", probes.Healthz)
 	mux.HandleFunc("GET /readyz", probes.Readyz)
 	mux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{Registry: reg}))
 	if opts.Routes != nil {
 		opts.Routes(mux, reg)
+	}
+	if built.Routes != nil {
+		built.Routes(mux)
 	}
 
 	ln := opts.Listener
@@ -106,10 +142,10 @@ func Run(ctx context.Context, opts Options) error {
 			return fmt.Errorf("listen %s: %w", cfg.httpAddr, err)
 		}
 	}
-	srv := httpx.NewServer(mux)
+	srv := httpx.NewServer(httpx.Instrument(mux, reg))
 
 	// Failures from the server or a worker; buffered so no sender blocks after shutdown starts.
-	failures := make(chan error, len(opts.Workers)+1)
+	failures := make(chan error, len(workers)+1)
 
 	var serving sync.WaitGroup
 	serving.Go(func() {
@@ -121,7 +157,7 @@ func Run(ctx context.Context, opts Options) error {
 	workCtx, cancelWork := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancelWork()
 	var working sync.WaitGroup
-	for _, w := range opts.Workers {
+	for _, w := range workers {
 		working.Go(func() {
 			if err := w.Run(workCtx); err != nil && !errors.Is(err, context.Canceled) {
 				failures <- fmt.Errorf("worker %s: %w", w.Name, err)
@@ -130,7 +166,7 @@ func Run(ctx context.Context, opts Options) error {
 	}
 
 	probes.SetReady(true)
-	log.Info("started", slog.String("addr", ln.Addr().String()), slog.Int("workers", len(opts.Workers)))
+	log.Info("started", slog.String("addr", ln.Addr().String()), slog.Int("workers", len(workers)))
 
 	var cause error
 	select {
@@ -179,4 +215,37 @@ func Run(ctx context.Context, opts Options) error {
 	}
 	log.Info("stopped")
 	return nil
+}
+
+// Migrate is the `<service> migrate` one-shot: applies the service's migrations from DATABASE_URL
+// and exits.
+func Migrate(ctx context.Context, name string, fsys fs.FS) error {
+	log, err := logging.New(name, config.String("LOG_LEVEL", "info"), os.Stdout)
+	if err != nil {
+		return fmt.Errorf("logging: %w", err)
+	}
+	url, err := config.Required("DATABASE_URL")
+	if err == nil {
+		err = db.Migrate(ctx, url, fsys, log)
+	}
+	if err != nil {
+		log.Error("migrate failed", slog.Any("error", err))
+		return err
+	}
+	log.Info("migrations up to date")
+	return nil
+}
+
+// Main dispatches `<service> migrate` or runs the service; it is the whole of cmd/<service>.
+func Main(opts Options, migrations fs.FS) {
+	ctx := context.Background()
+	var err error
+	if len(os.Args) > 1 && os.Args[1] == "migrate" {
+		err = Migrate(ctx, opts.Name, migrations)
+	} else {
+		err = Run(ctx, opts)
+	}
+	if err != nil {
+		os.Exit(1) // already logged
+	}
 }

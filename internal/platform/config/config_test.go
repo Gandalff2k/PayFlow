@@ -48,3 +48,29 @@ func TestDuration(t *testing.T) {
 		})
 	}
 }
+
+func TestInt(t *testing.T) {
+	t.Setenv("PF_TEST_INT", "")
+	if got, err := Int("PF_TEST_INT", 290); err != nil || got != 290 {
+		t.Fatalf("unset: got %d, %v", got, err)
+	}
+	t.Setenv("PF_TEST_INT", "42")
+	if got, err := Int("PF_TEST_INT", 290); err != nil || got != 42 {
+		t.Fatalf("set: got %d, %v", got, err)
+	}
+	t.Setenv("PF_TEST_INT", "4.2")
+	if _, err := Int("PF_TEST_INT", 290); err == nil {
+		t.Fatal("want error for non-integer")
+	}
+}
+
+func TestRequired(t *testing.T) {
+	t.Setenv("PF_TEST_REQUIRED", "")
+	if _, err := Required("PF_TEST_REQUIRED"); err == nil {
+		t.Fatal("want error when unset")
+	}
+	t.Setenv("PF_TEST_REQUIRED", "postgres://x")
+	if got, err := Required("PF_TEST_REQUIRED"); err != nil || got != "postgres://x" {
+		t.Fatalf("got %q, %v", got, err)
+	}
+}

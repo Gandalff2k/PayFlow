@@ -5,6 +5,12 @@ scrape_configs:
   - job_name: payments
     static_configs:
       - targets: ["payments-1:8080", "payments-2:8080"]
+  - job_name: ledger
+    static_configs:
+      - targets: ["ledger-1:8080", "ledger-2:8080"]
+  - job_name: bank-sim
+    static_configs:
+      - targets: ["bank-sim:8080"]
   - job_name: prometheus
     static_configs:
       - targets: ["localhost:9090"]

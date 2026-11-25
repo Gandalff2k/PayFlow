@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PayFlow console</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --text:#1c2230; --muted:#6b7280; --line:#e3e6eb; --accent:#2f5bea;
+          --ok:#1a7f4b; --bad:#b42318; --warn:#a15c00; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#14171c; --card:#1c2027; --text:#e6e8ec; --muted:#9aa3af; --line:#2c323b; --accent:#7c9bff;
+            --ok:#4cc38a; --bad:#ff7b72; --warn:#e3a33b; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui, sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; gap:16px; align-items:center; padding:12px 16px; border-bottom:1px solid var(--line); background:var(--card); flex-wrap:wrap; }
+  header h1 { font-size:16px; margin:0 12px 0 0; }
+  nav button { background:none; border:0; color:var(--muted); font:inherit; padding:6px 8px; cursor:pointer; border-radius:6px; }
+  nav button.active { color:var(--text); background:var(--bg); }
+  main { max-width:960px; margin:0 auto; padding:16px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; margin-bottom:16px; }
+  label { display:block; color:var(--muted); font-size:12px; margin:8px 0 4px; }
+  input, select { font:inherit; padding:7px 9px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--text); width:100%; }
+  .row { display:grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap:12px; }
+  button.primary { margin-top:12px; background:var(--accent); color:#fff; border:0; padding:8px 14px; border-radius:6px; font:inherit; cursor:pointer; }
+  table { width:100%; border-collapse:collapse; }
+  th, td { text-align:left; padding:7px 6px; border-bottom:1px solid var(--line); font-variant-numeric: tabular-nums; }
+  th { color:var(--muted); font-weight:500; font-size:12px; }
+  tr.click { cursor:pointer; } tr.click:hover { background:var(--bg); }
+  .mono { font-family: ui-monospace, monospace; font-size:12px; }
+  .s-captured, .s-completed { color:var(--ok); } .s-declined, .s-failed { color:var(--bad); }
+  .s-processing, .s-pending { color:var(--warn); } .s-refunded, .s-partially_refunded { color:var(--accent); }
+  pre { background:var(--bg); padding:10px; border-radius:6px; overflow:auto; font-size:12px; margin:6px 0 0; }
+  .timeline li { margin-bottom:10px; }
+  .muted { color:var(--muted); }
+  .hidden { display:none; }
+  .table-wrap { overflow-x:auto; }
+</style>
+</head>
+<body>
+<header>
+  <h1>PayFlow</h1>
+  <nav>
+    <button data-tab="create" class="active">New payment</button>
+    <button data-tab="list">Payments</button>
+    <button data-tab="balances">Balances</button>
+  </nav>
+  <div style="margin-left:auto; min-width:160px">
+    <select id="merchant"><option>m_demo_1</option><option>m_demo_2</option></select>
+  </div>
+</header>
+<main>
+  <section id="tab-create" class="card">
+    <div class="row">
+      <div><label>Amount (minor units)</label><input id="amount" type="number" min="1" value="1099"></div>
+      <div><label>Currency</label><select id="currency"><option>USD</option><option>EUR</option><option>GBP</option><option>UAH</option><option>JPY</option><option>KWD</option></select></div>
+      <div><label>Card token</label>
+        <select id="token">
+          <option value="tok_ok">tok_ok — approved</option>
+          <option value="tok_insufficient_funds">tok_insufficient_funds — soft decline</option>
+          <option value="tok_do_not_honor">tok_do_not_honor — soft decline</option>
+          <option value="tok_stolen">tok_stolen — hard decline</option>
+          <option value="tok_slow">tok_slow — bank times out (202)</option>
+        </select></div>
+    </div>
+    <label>Description</label><input id="description" value="Order 42">
+    <button class="primary" id="pay">Pay</button>
+    <p class="muted">Each submit gets a new Idempotency-Key (a double click reuses it); "Replay last" resends the previous one.</p>
+    <button id="replay" class="primary" style="background:var(--muted)" disabled>Replay last</button>
+    <pre id="create-result" class="hidden"></pre>
+  </section>
+
+  <section id="tab-list" class="card hidden">
+    <div class="table-wrap"><table>
+      <thead><tr><th>Created</th><th>Status</th><th>Amount</th><th>Fee</th><th>Refunded</th><th>Id</th></tr></thead>
+      <tbody id="payments"></tbody>
+    </table></div>
+  </section>
+
+  <section id="tab-detail" class="card hidden">
+    <div id="detail"></div>
+    <h3>Refund</h3>
+    <div class="row">
+      <div><label>Amount (empty = the rest)</label><input id="refund-amount" type="number" min="1"></div>
+      <div><label>Reason</label><input id="refund-reason" value="requested_by_customer"></div>
+    </div>
+    <button class="primary" id="refund">Refund</button>
+    <pre id="refund-result" class="hidden"></pre>
+    <h3>Timeline</h3>
+    <ol class="timeline" id="timeline"></ol>
+  </section>
+
+  <section id="tab-balances" class="card hidden">
+    <table><thead><tr><th>Currency</th><th>Available</th></tr></thead><tbody id="balances"></tbody></table>
+    <p class="muted">From the ledger: captured amounts minus fees and refunds. Fees are not returned on refunds.</p>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const exps = { USD:2, EUR:2, GBP:2, UAH:2, JPY:0, KWD:3 };
+const fmt = (a) => a ? (a.minor / 10 ** exps[a.currency]).toFixed(exps[a.currency]) + " " + a.currency : "—";
+const merchant = () => $("merchant").value;
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;" }[c]));
+let current = null, lastCreate = null, timer = null;
+// A click while the previous submit is still in flight reuses its key, so a double click is a replay.
+const inFlight = {};
+const submitKey = (form) => inFlight[form] ??= crypto.randomUUID();
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, { ...opts, headers: { "Content-Type": "application/json", "X-Merchant-Id": merchant(), ...(opts.headers || {}) } });
+  const text = await res.text();
+  let body; try { body = JSON.parse(text); } catch { body = text; }
+  return { status: res.status, body };
+}
+
+function show(tab) {
+  for (const s of document.querySelectorAll("main > section")) s.classList.toggle("hidden", s.id !== "tab-" + tab);
+  for (const b of document.querySelectorAll("nav button")) b.classList.toggle("active", b.dataset.tab === tab);
+  clearInterval(timer);
+  if (tab === "list") { loadList(); timer = setInterval(loadList, 2000); }
+  if (tab === "balances") { loadBalances(); timer = setInterval(loadBalances, 2000); }
+  if (tab === "detail") { timer = setInterval(() => loadDetail(current), 2000); }
+}
+for (const b of document.querySelectorAll("nav button")) b.onclick = () => show(b.dataset.tab);
+$("merchant").onchange = () => show("list");
+
+async function create(key) {
+  const body = { amount: { minor: Number($("amount").value), currency: $("currency").value },
+                 card_token: $("token").value, description: $("description").value };
+  lastCreate = { key, body: JSON.stringify(body) };
+  $("replay").disabled = false;
+  const res = await api("/api/payments/v1/payments", { method: "POST", body: lastCreate.body, headers: { "Idempotency-Key": key } });
+  if (inFlight.pay === key) delete inFlight.pay;
+  $("create-result").classList.remove("hidden");
+  $("create-result").textContent = res.status + "\n" + JSON.stringify(res.body, null, 2);
+}
+$("pay").onclick = () => create(submitKey("pay"));
+$("replay").onclick = () => lastCreate && create(lastCreate.key);
+
+async function loadList() {
+  const res = await api("/api/payments/v1/payments?limit=50");
+  if (res.status !== 200) return;
+  $("payments").innerHTML = res.body.payments.map((p) => `
+    <tr class="click" data-id="${esc(p.id)}">
+      <td>${esc(new Date(p.created_at).toLocaleTimeString())}</td>
+      <td class="s-${esc(p.status)}">${esc(p.status)}</td>
+      <td>${esc(fmt(p.amount))}</td><td>${esc(fmt(p.fee))}</td><td>${esc(fmt(p.refunded))}</td>
+      <td class="mono">${esc(p.id)}</td></tr>`).join("");
+  for (const tr of document.querySelectorAll("#payments tr")) tr.onclick = () => { current = tr.dataset.id; show("detail"); loadDetail(current); };
+}
+
+async function loadDetail(id) {
+  if (!id) return;
+  const res = await api("/api/payments/v1/payments/" + id);
+  if (res.status !== 200) { $("detail").textContent = "Not found"; return; }
+  const p = res.body;
+  $("detail").innerHTML = `
+    <h2 class="s-${esc(p.status)}">${esc(p.status)} · ${esc(fmt(p.amount))}</h2>
+    <p class="mono">${esc(p.id)}</p>
+    <p>Fee ${esc(fmt(p.fee))} · Refunded ${esc(fmt(p.refunded))}${p.decline ? " · Decline " + esc(p.decline.category + "/" + p.decline.code) : ""}</p>
+    ${p.refunds.length ? "<table><tr><th>Refund</th><th>Status</th><th>Amount</th></tr>" + p.refunds.map((r) =>
+      `<tr><td class="mono">${esc(r.id)}</td><td class="s-${esc(r.status)}">${esc(r.status)}</td><td>${esc(fmt(r.amount))}</td></tr>`).join("") + "</table>" : ""}`;
+  $("timeline").innerHTML = p.timeline.map((e) => `
+    <li><strong>${esc(e.version)}. ${esc(e.type)}</strong> <span class="muted">${esc(new Date(e.recorded_at).toLocaleTimeString())}</span>
+    <pre>${esc(JSON.stringify(e.data, null, 2))}</pre></li>`).join("");
+}
+
+$("refund").onclick = async () => {
+  if (!current) return;
+  const body = { reason: $("refund-reason").value };
+  const minor = $("refund-amount").value;
+  if (minor) {
+    const p = await api("/api/payments/v1/payments/" + current);
+    body.amount = { minor: Number(minor), currency: p.body.amount.currency };
+  }
+  const key = submitKey("refund");
+  const res = await api(`/api/payments/v1/payments/${current}/refunds`, { method: "POST", body: JSON.stringify(body), headers: { "Idempotency-Key": key } });
+  if (inFlight.refund === key) delete inFlight.refund;
+  $("refund-result").classList.remove("hidden");
+  $("refund-result").textContent = res.status + "\n" + JSON.stringify(res.body, null, 2);
+  loadDetail(current);
+};
+
+async function loadBalances() {
+  const res = await api(`/api/ledger/v1/merchants/${merchant()}/balances`);
+  if (res.status !== 200) return;
+  $("balances").innerHTML = res.body.balances.length
+    ? res.body.balances.map((b) => `<tr><td>${esc(b.currency)}</td><td>${esc(fmt({ minor: b.available_minor, currency: b.currency }))}</td></tr>`).join("")
+    : `<tr><td colspan="2" class="muted">No postings yet</td></tr>`;
+}
+</script>
+</body>
+</html>

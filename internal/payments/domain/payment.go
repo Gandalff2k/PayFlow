@@ -1,0 +1,114 @@
+package domain
+
+import (
+	"errors"
+
+	"github.com/google/uuid"
+
+	"github.com/Gandalff2k/PayFlow/internal/platform/money"
+)
+
+type Status string
+
+const (
+	StatusProcessing        Status = "processing"
+	StatusCaptured          Status = "captured"
+	StatusDeclined          Status = "declined"
+	StatusPartiallyRefunded Status = "partially_refunded"
+	StatusRefunded          Status = "refunded"
+)
+
+type AttemptStatus string
+
+const (
+	AttemptStatusStarted  AttemptStatus = "started"
+	AttemptStatusApproved AttemptStatus = "approved"
+	AttemptStatusDeclined AttemptStatus = "declined"
+	AttemptStatusTimedOut AttemptStatus = "timed_out"
+)
+
+type RefundStatus string
+
+const (
+	RefundStatusPending   RefundStatus = "pending"
+	RefundStatusCompleted RefundStatus = "completed"
+	RefundStatusFailed    RefundStatus = "failed"
+)
+
+type DeclineCategory string
+
+const (
+	DeclineSoft DeclineCategory = "soft"
+	DeclineHard DeclineCategory = "hard"
+)
+
+type Decline struct {
+	Category DeclineCategory `json:"category"`
+	Code     string          `json:"code"`
+	Bank     string          `json:"bank"`
+}
+
+var (
+	ErrInvalidTransition     = errors.New("invalid transition")
+	ErrNotRefundable         = errors.New("payment not refundable")
+	ErrRefundInProgress      = errors.New("refund in progress")
+	ErrRefundExceedsCaptured = errors.New("refund exceeds captured amount")
+	ErrInvalidAmount         = errors.New("amount must be positive")
+	ErrUnknownRefund         = errors.New("unknown refund")
+)
+
+type Attempt struct {
+	ID      uuid.UUID
+	Bank    string
+	Status  AttemptStatus
+	BankRef string
+	Decline *Decline
+}
+
+type Refund struct {
+	ID          uuid.UUID
+	Amount      money.Amount
+	Reason      string
+	Status      RefundStatus
+	BankRef     string
+	FailureCode string
+}
+
+// Payment is rebuilt from its events; Version is the number of events applied.
+type Payment struct {
+	ID          uuid.UUID
+	MerchantID  string
+	Amount      money.Amount
+	CardToken   string
+	Description string
+	Status      Status
+	Attempt     Attempt
+	Fee         money.Amount
+	Refunded    money.Amount
+	Refunds     []Refund
+	Version     int
+}
+
+func (p Payment) Exists() bool { return p.Version > 0 }
+
+func (p Payment) PendingRefund() (Refund, bool) {
+	for _, r := range p.Refunds {
+		if r.Status == RefundStatusPending {
+			return r, true
+		}
+	}
+	return Refund{}, false
+}
+
+func (p Payment) Refund(id uuid.UUID) (Refund, bool) {
+	for _, r := range p.Refunds {
+		if r.ID == id {
+			return r, true
+		}
+	}
+	return Refund{}, false
+}
+
+func (p Payment) Refundable() (money.Amount, error) {
+	return p.Amount.Sub(p.Refunded)
+}
