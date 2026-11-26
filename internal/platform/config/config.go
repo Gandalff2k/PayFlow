@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -47,4 +48,24 @@ func Int(key string, fallback int) (int, error) {
 		return 0, fmt.Errorf("%s: %w", key, err)
 	}
 	return n, nil
+}
+
+// Durations parses a comma-separated list such as "15s,30s,45s".
+func Durations(key string, fallback []time.Duration) ([]time.Duration, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback, nil
+	}
+	var out []time.Duration
+	for _, part := range strings.Split(v, ",") {
+		d, err := time.ParseDuration(strings.TrimSpace(part))
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", key, err)
+		}
+		if d <= 0 {
+			return nil, fmt.Errorf("%s: %q must be positive", key, part)
+		}
+		out = append(out, d)
+	}
+	return out, nil
 }

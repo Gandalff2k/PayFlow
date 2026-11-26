@@ -14,8 +14,12 @@ func main() {
 		Name: "console",
 		Init: func(context.Context, app.Env) (app.Components, error) {
 			routes, err := console.Routes(console.Upstreams{
-				Payments: config.String("PAYMENTS_URL", "http://localhost:18081"),
-				Ledger:   config.String("LEDGER_URL", "http://localhost:18083"),
+				"payments":     config.String("PAYMENTS_URL", "http://localhost:18081"),
+				"ledger":       config.String("LEDGER_URL", "http://localhost:18083"),
+				"billing":      config.String("BILLING_URL", "http://localhost:18085"),
+				"webhooks":     config.String("WEBHOOKS_URL", "http://localhost:18087"),
+				"bank-sim":     config.String("BANK_SIM_URL", "http://localhost:18089"),
+				"merchant-sim": config.String("MERCHANT_SIM_URL", "http://localhost:18091"),
 			})
 			if err != nil {
 				return app.Components{}, err

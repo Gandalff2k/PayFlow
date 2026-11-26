@@ -74,3 +74,15 @@ func TestRequired(t *testing.T) {
 		t.Fatalf("got %q, %v", got, err)
 	}
 }
+
+func TestDurations(t *testing.T) {
+	t.Setenv("PF_TEST_DURATIONS", "15s, 1m,2h")
+	got, err := Durations("PF_TEST_DURATIONS", nil)
+	if err != nil || len(got) != 3 || got[1] != time.Minute || got[2] != 2*time.Hour {
+		t.Fatalf("got %v, %v", got, err)
+	}
+	t.Setenv("PF_TEST_DURATIONS", "15s,-1s")
+	if _, err := Durations("PF_TEST_DURATIONS", nil); err == nil {
+		t.Fatal("want error for a negative delay")
+	}
+}

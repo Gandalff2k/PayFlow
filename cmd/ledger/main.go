@@ -35,8 +35,7 @@ func initLedger(ctx context.Context, env platform.Env) (platform.Components, err
 	c, err := kafka.NewConsumer(kafka.ConsumerConfig{
 		Brokers:        brokers,
 		Group:          consumer.Name,
-		Topic:          contracts.TopicPaymentsEvents,
-		DLQTopic:       contracts.TopicPaymentsEvents + ".dlq." + consumer.Name,
+		Topics:         map[string]string{contracts.TopicPaymentsEvents: contracts.TopicPaymentsEvents + ".dlq." + consumer.Name},
 		MaxAttempts:    attempts,
 		BaseBackoff:    200 * time.Millisecond,
 		HandlerTimeout: 10 * time.Second,

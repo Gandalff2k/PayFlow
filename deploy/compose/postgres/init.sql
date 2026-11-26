@@ -1,4 +1,4 @@
--- One database per servicee. Runs only when the volume is empty.
+-- One database per service . Runs only when the volume is empty.
 CREATE DATABASE payments;
 CREATE DATABASE vault;
 CREATE DATABASE antifraud;

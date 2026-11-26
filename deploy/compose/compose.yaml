@@ -42,6 +42,42 @@ x-ledger: &ledger
   stop_grace_period: 30s
   restart: unless-stopped
 
+x-billing: &billing
+  image: payflow/billing:dev
+  pull_policy: never
+  environment:
+    HTTP_ADDR: ":8080"
+    LOG_LEVEL: info
+    SHUTDOWN_TIMEOUT: 25s
+    DATABASE_URL: postgres://payflow:payflow@postgres:5432/billing?sslmode=disable
+    KAFKA_BROKERS: kafka:9092
+    BILLING_RETRY_SCHEDULE: 15s,30s,45s
+  depends_on:
+    billing-migrate:
+      condition: service_completed_successfully
+    kafka-init:
+      condition: service_completed_successfully
+  stop_grace_period: 30s
+  restart: unless-stopped
+
+x-webhooks: &webhooks
+  image: payflow/webhooks:dev
+  pull_policy: never
+  environment:
+    HTTP_ADDR: ":8080"
+    LOG_LEVEL: info
+    SHUTDOWN_TIMEOUT: 25s
+    DATABASE_URL: postgres://payflow:payflow@postgres:5432/webhooks?sslmode=disable
+    KAFKA_BROKERS: kafka:9092
+    WEBHOOK_RETRY_SCHEDULE: 2s,4s,8s
+  depends_on:
+    webhooks-migrate:
+      condition: service_completed_successfully
+    kafka-init:
+      condition: service_completed_successfully
+  stop_grace_period: 30s
+  restart: unless-stopped
+
 services:
   postgres:
     image: postgres:17.6
@@ -146,8 +182,13 @@ services:
         topics=/opt/kafka/bin/kafka-topics.sh
         $$topics --bootstrap-server kafka:9092 --create --if-not-exists --topic payments.events \
           --partitions 12 --config retention.ms=604800000
-        $$topics --bootstrap-server kafka:9092 --create --if-not-exists --topic payments.events.dlq.ledger \
-          --partitions 1 --config retention.ms=2592000000
+        $$topics --bootstrap-server kafka:9092 --create --if-not-exists --topic billing.events \
+          --partitions 12 --config retention.ms=604800000
+        for dlq in payments.events.dlq.ledger payments.events.dlq.billing payments.events.dlq.webhooks \
+                   billing.events.dlq.payments billing.events.dlq.webhooks; do
+          $$topics --bootstrap-server kafka:9092 --create --if-not-exists --topic "$$dlq" \
+            --partitions 1 --config retention.ms=2592000000
+        done
     depends_on:
       kafka:
         condition: service_healthy
@@ -211,6 +252,64 @@ services:
       - "18089:8080"
     restart: unless-stopped
 
+  billing-migrate:
+    build:
+      <<: *build
+      args:
+        SERVICE: billing
+    image: payflow/billing:dev
+    command: ["migrate"]
+    environment:
+      DATABASE_URL: postgres://payflow:payflow@postgres:5432/billing?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  billing-1:
+    <<: *billing
+    ports:
+      - "18085:8080"
+
+  billing-2:
+    <<: *billing
+    ports:
+      - "18086:8080"
+
+  webhooks-migrate:
+    build:
+      <<: *build
+      args:
+        SERVICE: webhooks
+    image: payflow/webhooks:dev
+    command: ["migrate"]
+    environment:
+      DATABASE_URL: postgres://payflow:payflow@postgres:5432/webhooks?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  webhooks-1:
+    <<: *webhooks
+    ports:
+      - "18087:8080"
+
+  webhooks-2:
+    <<: *webhooks
+    ports:
+      - "18088:8080"
+
+  merchant-sim:
+    build:
+      <<: *build
+      args:
+        SERVICE: merchant-sim
+    image: payflow/merchant-sim:dev
+    environment:
+      HTTP_ADDR: ":8080"
+    ports:
+      - "18091:8080"
+    restart: unless-stopped
+
   console:
     build:
       <<: *build
@@ -221,11 +320,17 @@ services:
       HTTP_ADDR: ":8080"
       PAYMENTS_URL: http://payments-1:8080
       LEDGER_URL: http://ledger-1:8080
+      BILLING_URL: http://billing-1:8080
+      WEBHOOKS_URL: http://webhooks-1:8080
+      BANK_SIM_URL: http://bank-sim:8080
+      MERCHANT_SIM_URL: http://merchant-sim:8080
     ports:
       - "18080:8080"
     depends_on:
       - payments-1
       - ledger-1
+      - billing-1
+      - webhooks-1
     restart: unless-stopped
 
 volumes:

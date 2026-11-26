@@ -70,7 +70,7 @@ func TestStuckPartitionDoesNotStallOthers(t *testing.T) {
 	}
 
 	c, err := kafka.NewConsumer(kafka.ConsumerConfig{
-		Brokers: kf.Brokers[0], Group: "g-" + topic, Topic: topic, DLQTopic: topic + ".dlq",
+		Brokers: kf.Brokers[0], Group: "g-" + topic, Topics: map[string]string{topic: topic + ".dlq"},
 		MaxAttempts: 1, BaseBackoff: 10 * time.Millisecond, HandlerTimeout: time.Minute,
 	}, handler, slog.New(slog.DiscardHandler), prometheus.NewRegistry())
 	if err != nil {

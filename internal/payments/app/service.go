@@ -52,12 +52,18 @@ type Response struct {
 	Outcome string
 }
 
+// OutcomeReplay marks a response served from the idempotency key instead of new work.
+const OutcomeReplay = "replay"
+
 type ChargeRequest struct {
 	MerchantID     string
 	IdempotencyKey string
 	Amount         money.Amount
 	CardToken      string
 	Description    string
+	Initiator      domain.Initiator
+	SubscriptionID *uuid.UUID
+	RenewalID      *uuid.UUID
 }
 
 type RefundRequest struct {
@@ -69,11 +75,17 @@ type RefundRequest struct {
 }
 
 func (s *Service) Charge(ctx context.Context, req ChargeRequest) (Response, error) {
+	if req.Initiator == "" {
+		req.Initiator = domain.InitiatorCustomer
+	}
 	hash, err := idempotency.Hash(http.MethodPost, "/v1/payments", struct {
-		Amount      money.Amount `json:"amount"`
-		CardToken   string       `json:"card_token"`
-		Description string       `json:"description"`
-	}{req.Amount, req.CardToken, req.Description})
+		Amount         money.Amount     `json:"amount"`
+		CardToken      string           `json:"card_token"`
+		Description    string           `json:"description"`
+		Initiator      domain.Initiator `json:"initiator"`
+		SubscriptionID *uuid.UUID       `json:"subscription_id"`
+		RenewalID      *uuid.UUID       `json:"renewal_id"`
+	}{req.Amount, req.CardToken, req.Description, req.Initiator, req.SubscriptionID, req.RenewalID})
 	if err != nil {
 		return Response{}, err
 	}
@@ -116,6 +128,7 @@ func (s *Service) createPayment(ctx context.Context, tx pgx.Tx, req ChargeReques
 	events, err := domain.Decide(domain.Payment{}, domain.Create{
 		PaymentID: paymentID, AttemptID: attemptID, MerchantID: req.MerchantID, Amount: req.Amount,
 		CardToken: req.CardToken, Description: req.Description, Bank: s.cfg.BankName,
+		Initiator: req.Initiator, SubscriptionID: req.SubscriptionID, RenewalID: req.RenewalID,
 	})
 	if err != nil {
 		return claim, snapshot{}, err
@@ -357,7 +370,7 @@ func (s *Service) List(ctx context.Context, merchantID string, before *uuid.UUID
 func settledByClaim(claim idempotency.Result) (Response, bool) {
 	switch claim.Outcome {
 	case idempotency.Replay:
-		return Response{Status: claim.ResponseCode, Body: claim.ResponseBody, Outcome: "replay"}, true
+		return Response{Status: claim.ResponseCode, Body: claim.ResponseBody, Outcome: OutcomeReplay}, true
 	case idempotency.InProgress:
 		return inProgressResponse(), true
 	case idempotency.Mismatch:

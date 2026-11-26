@@ -1,10 +1,6 @@
 package app
 
 import (
-	"encoding/json"
-	"fmt"
-	"strconv"
-
 	"github.com/google/uuid"
 
 	"github.com/Gandalff2k/PayFlow/internal/contracts"
@@ -12,8 +8,6 @@ import (
 	"github.com/Gandalff2k/PayFlow/internal/payments/eventstore"
 	"github.com/Gandalff2k/PayFlow/internal/platform/outbox"
 )
-
-const integrationSchemaVersion = 1
 
 // integrationMessages turns the domain events just appended into the coarse events other services
 // see. p is the state after those events, so totals such as refunded_total are current.
@@ -28,12 +22,14 @@ func integrationMessages(p domain.Payment, appended []eventstore.Record) ([]outb
 		case domain.PaymentCaptured:
 			typ, data = contracts.TypePaymentCaptured, contracts.PaymentCaptured{
 				PaymentID: p.ID, MerchantID: p.MerchantID, Amount: e.Amount, Fee: e.Fee,
-				Initiator: contracts.InitiatorCustomer, Bank: p.Attempt.Bank, Attempts: 1,
+				Initiator: string(p.Initiator), Bank: p.Attempt.Bank, Attempts: 1,
+				SubscriptionID: optionalID(p.SubscriptionID), RenewalID: optionalID(p.RenewalID),
 			}
 		case domain.PaymentDeclined:
 			typ, data = contracts.TypePaymentDeclined, contracts.PaymentDeclined{
 				PaymentID: p.ID, MerchantID: p.MerchantID, Amount: p.Amount,
-				Initiator: contracts.InitiatorCustomer, Attempts: 1,
+				Initiator: string(p.Initiator), Attempts: 1,
+				SubscriptionID: optionalID(p.SubscriptionID), RenewalID: optionalID(p.RenewalID),
 				Decline: contracts.Decline{Category: string(e.Decline.Category), Code: e.Decline.Code, Bank: e.Decline.Bank},
 			}
 		case domain.RefundCompleted:
@@ -54,32 +50,20 @@ func integrationMessages(p domain.Payment, appended []eventstore.Record) ([]outb
 	return msgs, nil
 }
 
+func optionalID(id uuid.UUID) *uuid.UUID {
+	if id == uuid.Nil {
+		return nil
+	}
+	return &id
+}
+
 func envelope(paymentID uuid.UUID, cause eventstore.Record, typ string, data any) (outbox.Message, error) {
-	rawData, err := json.Marshal(data)
+	m, err := contracts.Encode(contracts.Event{
+		Topic: contracts.TopicPaymentsEvents, Type: typ, AggregateID: paymentID, AggregateSeq: cause.Version,
+		CausationID: cause.EventID.String(), OccurredAt: cause.RecordedAt, Producer: "payments", Data: data,
+	})
 	if err != nil {
-		return outbox.Message{}, fmt.Errorf("encode %s: %w", typ, err)
+		return outbox.Message{}, err
 	}
-	eventID, err := uuid.NewV7()
-	if err != nil {
-		return outbox.Message{}, fmt.Errorf("event id: %w", err)
-	}
-	env := contracts.Envelope{
-		EventID: eventID, Type: typ, SchemaVersion: integrationSchemaVersion,
-		AggregateID: paymentID, AggregateSeq: cause.Version,
-		CorrelationID: paymentID.String(), CausationID: cause.EventID.String(),
-		OccurredAt: cause.RecordedAt, Producer: "payments", Data: rawData,
-	}
-	payload, err := json.Marshal(env)
-	if err != nil {
-		return outbox.Message{}, fmt.Errorf("encode envelope: %w", err)
-	}
-	return outbox.Message{
-		Topic: contracts.TopicPaymentsEvents, Key: paymentID.String(), Payload: payload,
-		Headers: map[string]string{
-			contracts.HeaderType:          typ,
-			contracts.HeaderSchemaVersion: strconv.Itoa(integrationSchemaVersion),
-			contracts.HeaderEventID:       eventID.String(),
-			contracts.HeaderCorrelationID: paymentID.String(),
-		},
-	}, nil
+	return outbox.Message{Topic: m.Topic, Key: m.Key, Payload: m.Payload, Headers: m.Headers}, nil
 }

@@ -4,7 +4,8 @@
 set -euo pipefail
 
 compose=(docker compose -f deploy/compose/compose.yaml)
-replicas=("payments-1:18081" "payments-2:18082" "ledger-1:18083" "ledger-2:18084" "bank-sim:18089" "console:18080")
+replicas=("payments-1:18081" "payments-2:18082" "ledger-1:18083" "ledger-2:18084" "billing-1:18085" "billing-2:18086"
+  "webhooks-1:18087" "webhooks-2:18088" "bank-sim:18089" "merchant-sim:18091" "console:18080")
 
 cleanup() { "${compose[@]}" down -v --remove-orphans >/dev/null 2>&1 || true; }
 trap cleanup EXIT
@@ -117,6 +118,58 @@ postings=$("${compose[@]}" exec -T postgres psql -U payflow -d ledger -Atc "sele
 slow=$(pay smoke-slow 500 tok_slow 18082)
 expect_status "$slow" 202 "slow bank"
 echo "ok: decline returns 201 declined with no ledger posting, bank timeout returns 202 processing"
+
+# Stage 2: a subscription whose second month is declined and recovered by the retry.
+sub() { curl -sS -H 'Content-Type: application/json' -H 'X-Merchant-Id: m_sub' "$@"; }
+wait_until() {
+  local what=$1 seconds=$2; shift 2
+  for _ in $(seq 1 "$seconds"); do
+    if "$@"; then return 0; fi
+    sleep 1
+  done
+  echo "timed out after ${seconds}s waiting for ${what}" >&2
+  exit 1
+}
+
+secret=$(sub -d '{"url":"http://merchant-sim:8080/webhooks/m_sub"}' http://localhost:18087/v1/webhook-endpoints | field secret)
+curl -fsS -X PUT -H 'Content-Type: application/json' -d "{\"secret\":\"${secret}\"}" http://localhost:18091/v1/endpoints/m_sub/secret
+curl -fsS -X PUT -H 'Content-Type: application/json' -d '{"outcomes":["approved","insufficient_funds","approved"]}' \
+  http://localhost:18089/v1/test/cards/tok_smoke_sub/script
+plan_id=$(sub -H 'Idempotency-Key: smoke-plan' \
+  -d '{"name":"Smoke","amount":{"minor":999,"currency":"USD"},"interval":"minute","interval_count":1}' \
+  http://localhost:18085/v1/plans | field id)
+sub_id=$(sub -H 'Idempotency-Key: smoke-sub' \
+  -d "{\"plan_id\":\"${plan_id}\",\"customer_ref\":\"cus_smoke\",\"card_token\":\"tok_smoke_sub\"}" \
+  http://localhost:18085/v1/subscriptions | field id)
+sub_field() { sub "http://localhost:18086/v1/subscriptions/${sub_id}" | field "$1"; }
+sub_status_is() { [[ $(sub_field status) == "$1" ]]; }
+
+wait_until "subscription active" 20 sub_status_is active
+echo "ok: first period charged merchant-initiated, subscription active"
+wait_until "second period declined" 90 sub_status_is past_due
+echo "ok: second period declined (soft), subscription past_due"
+recovered() { sub_status_is active && [[ $(sub_field paid_periods) == 2 ]]; }
+wait_until "retry recovered the month" 45 recovered
+echo "ok: retry captured, subscription active with 2 paid periods"
+
+# Each period: 999 - (round_half_even(999 × 290 / 10000) + 30) = 999 - 59 = 940
+sub_balance() { [[ $(curl -fsS http://localhost:18084/v1/merchants/m_sub/balances | field balances.0.available_minor 2>/dev/null) == 1880 ]]; }
+wait_until "ledger balance 2 × (amount - fee)" 10 sub_balance
+echo "ok: ledger balance holds both paid periods"
+
+webhooks_arrived() {
+  python3 - "$(curl -fsS 'http://localhost:18091/v1/received?endpoint=m_sub')" <<'PY'
+import json, sys
+received = json.loads(sys.argv[1])["received"]
+delivered = [r for r in received if r["answered_status"] == 200]
+types = sorted(r["type"] for r in delivered)
+want = sorted(["payment.captured", "payment.captured", "payment.declined",
+               "subscription.activated", "subscription.past_due", "subscription.renewed"])
+sys.exit(0 if types == want and all(r["signature_valid"] for r in received) else 1)
+PY
+}
+wait_until "signed webhooks for every step" 20 webhooks_arrived
+echo "ok: merchant-sim received every payment and subscription event with a valid signature"
 
 "${compose[@]}" stop payments-1
 code=$(docker inspect -f '{{.State.ExitCode}}' "$("${compose[@]}" ps -aq payments-1)")

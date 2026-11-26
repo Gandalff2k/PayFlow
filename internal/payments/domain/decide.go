@@ -23,6 +23,10 @@ type Create struct {
 	CardToken   string
 	Description string
 	Bank        string
+	Initiator   Initiator
+	// Renewals only.
+	SubscriptionID *uuid.UUID
+	RenewalID      *uuid.UUID
 }
 
 type Pricing struct {
@@ -103,11 +107,14 @@ func decideCreate(p Payment, c Create) ([]Event, error) {
 	}
 	return []Event{
 		PaymentCreated{
-			PaymentID:   c.PaymentID,
-			MerchantID:  c.MerchantID,
-			Amount:      c.Amount,
-			CardToken:   c.CardToken,
-			Description: c.Description,
+			PaymentID:      c.PaymentID,
+			MerchantID:     c.MerchantID,
+			Amount:         c.Amount,
+			CardToken:      c.CardToken,
+			Description:    c.Description,
+			Initiator:      c.Initiator,
+			SubscriptionID: c.SubscriptionID,
+			RenewalID:      c.RenewalID,
 		},
 		AttemptStarted{AttemptID: c.AttemptID, Bank: c.Bank},
 	}, nil
@@ -196,6 +203,16 @@ func Apply(p Payment, e Event) Payment {
 		p.Amount = ev.Amount
 		p.CardToken = ev.CardToken
 		p.Description = ev.Description
+		p.Initiator = ev.Initiator
+		if p.Initiator == "" {
+			p.Initiator = InitiatorCustomer
+		}
+		if ev.SubscriptionID != nil {
+			p.SubscriptionID = *ev.SubscriptionID
+		}
+		if ev.RenewalID != nil {
+			p.RenewalID = *ev.RenewalID
+		}
 		p.Status = StatusProcessing
 		p.Fee = money.Zero(ev.Amount.Currency)
 		p.Refunded = money.Zero(ev.Amount.Currency)

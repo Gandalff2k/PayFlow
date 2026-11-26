@@ -43,7 +43,10 @@ type Decline struct {
 	Bank     string `json:"bank"`
 }
 
-const InitiatorCustomer = "customer"
+const (
+	InitiatorCustomer = "customer"
+	InitiatorMerchant = "merchant"
+)
 
 type PaymentCaptured struct {
 	PaymentID  uuid.UUID    `json:"payment_id"`
@@ -53,6 +56,9 @@ type PaymentCaptured struct {
 	Initiator  string       `json:"initiator"`
 	Bank       string       `json:"bank"`
 	Attempts   int          `json:"attempts"`
+	// Renewals only.
+	SubscriptionID *uuid.UUID `json:"subscription_id,omitempty"`
+	RenewalID      *uuid.UUID `json:"renewal_id,omitempty"`
 }
 
 type PaymentDeclined struct {
@@ -62,6 +68,9 @@ type PaymentDeclined struct {
 	Initiator  string       `json:"initiator"`
 	Decline    Decline      `json:"decline"`
 	Attempts   int          `json:"attempts"`
+	// Renewals only.
+	SubscriptionID *uuid.UUID `json:"subscription_id,omitempty"`
+	RenewalID      *uuid.UUID `json:"renewal_id,omitempty"`
 }
 
 type PaymentRefunded struct {

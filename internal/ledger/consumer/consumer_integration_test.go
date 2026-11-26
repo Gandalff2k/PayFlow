@@ -84,7 +84,7 @@ func startConsumers(t *testing.T, pool *pgxpool.Pool, topic, dlq, group string, 
 	var wg sync.WaitGroup
 	for range n {
 		c, err := kafka.NewConsumer(kafka.ConsumerConfig{
-			Brokers: kf.Brokers[0], Group: group, Topic: topic, DLQTopic: dlq,
+			Brokers: kf.Brokers[0], Group: group, Topics: map[string]string{topic: dlq},
 			MaxAttempts: 3, BaseBackoff: 20 * time.Millisecond, HandlerTimeout: 5 * time.Second,
 		}, consumer.Handler{Pool: pool}.Handle, slog.New(slog.DiscardHandler), prometheus.NewRegistry())
 		if err != nil {

@@ -8,6 +8,15 @@ scrape_configs:
   - job_name: ledger
     static_configs:
       - targets: ["ledger-1:8080", "ledger-2:8080"]
+  - job_name: billing
+    static_configs:
+      - targets: ["billing-1:8080", "billing-2:8080"]
+  - job_name: webhooks
+    static_configs:
+      - targets: ["webhooks-1:8080", "webhooks-2:8080"]
+  - job_name: merchant-sim
+    static_configs:
+      - targets: ["merchant-sim:8080"]
   - job_name: bank-sim
     static_configs:
       - targets: ["bank-sim:8080"]

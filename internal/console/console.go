@@ -15,27 +15,26 @@ import (
 //go:embed static
 var static embed.FS
 
-type Upstreams struct {
-	Payments string
-	Ledger   string
-}
+// Upstreams maps a console path prefix ("payments" → /api/payments/…) to a service base URL.
+type Upstreams map[string]string
 
 func Routes(up Upstreams) (func(mux *http.ServeMux), error) {
-	payments, err := proxy("/api/payments", up.Payments)
-	if err != nil {
-		return nil, err
-	}
-	ledger, err := proxy("/api/ledger", up.Ledger)
-	if err != nil {
-		return nil, err
+	proxies := map[string]http.Handler{}
+	for name, upstream := range up {
+		h, err := proxy("/api/"+name, upstream)
+		if err != nil {
+			return nil, err
+		}
+		proxies["/api/"+name+"/"] = h
 	}
 	files, err := fs.Sub(static, "static")
 	if err != nil {
 		return nil, fmt.Errorf("static files: %w", err)
 	}
 	return func(mux *http.ServeMux) {
-		mux.Handle("/api/payments/", payments)
-		mux.Handle("/api/ledger/", ledger)
+		for pattern, h := range proxies {
+			mux.Handle(pattern, h)
+		}
 		mux.Handle("/", http.FileServerFS(files))
 	}, nil
 }

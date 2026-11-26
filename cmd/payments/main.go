@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/Gandalff2k/PayFlow/internal/contracts"
 	"github.com/Gandalff2k/PayFlow/internal/payments/app"
 	"github.com/Gandalff2k/PayFlow/internal/payments/bank"
 	"github.com/Gandalff2k/PayFlow/internal/payments/domain"
 	"github.com/Gandalff2k/PayFlow/internal/payments/httpapi"
+	"github.com/Gandalff2k/PayFlow/internal/payments/renewals"
 	platform "github.com/Gandalff2k/PayFlow/internal/platform/app"
 	"github.com/Gandalff2k/PayFlow/internal/platform/config"
 	"github.com/Gandalff2k/PayFlow/internal/platform/db"
@@ -18,6 +20,8 @@ import (
 	"github.com/Gandalff2k/PayFlow/internal/platform/outbox"
 	"github.com/Gandalff2k/PayFlow/migrations"
 )
+
+const renewalBackoff = 500 * time.Millisecond
 
 func main() {
 	platform.Main(platform.Options{Name: "payments", Init: initPayments}, migrations.Payments())
@@ -56,11 +60,7 @@ func loadSettings() (settings, error) {
 	collect(err)
 	s.feeFixed, err = config.Int("FEE_FIXED_MINOR", 30)
 	collect(err)
-	s.relay.PollInterval, err = config.Duration("RELAY_POLL_INTERVAL", 100*time.Millisecond)
-	collect(err)
-	s.relay.BatchSize, err = config.Int("RELAY_BATCH_SIZE", 100)
-	collect(err)
-	s.relay.PublishTimeout, err = config.Duration("RELAY_PUBLISH_TIMEOUT", 5*time.Second)
+	s.relay, err = outbox.RelayConfigFromEnv()
 	collect(err)
 	if len(errs) > 0 {
 		return s, fmt.Errorf("config: %w", errors.Join(errs...))
@@ -93,11 +93,29 @@ func initPayments(ctx context.Context, env platform.Env) (platform.Components, e
 	})
 	api := httpapi.New(svc, env.Log, env.Registry)
 	relay := outbox.NewRelay(pool, producer, cfg.relay, env.Log, env.Registry)
+	renewalConsumer, err := kafka.NewConsumer(kafka.ConsumerConfig{
+		Brokers: cfg.kafkaBrokers,
+		Group:   renewals.Name,
+		Topics:  map[string]string{contracts.TopicBillingEvents: contracts.TopicBillingEvents + ".dlq." + renewals.Name},
+		// A charge that failed after its first transaction answers 409 until its idempotency
+		// lease runs out; retrying past the lease resumes it instead of dead-lettering it.
+		MaxAttempts:    kafka.AttemptsToOutlast(cfg.lease, renewalBackoff),
+		BaseBackoff:    renewalBackoff,
+		HandlerTimeout: cfg.bankTimeout + 10*time.Second,
+	}, renewals.Handler{Payments: svc}.Handle, env.Log, env.Registry)
+	if err != nil {
+		producer.Close()
+		pool.Close()
+		return platform.Components{}, err
+	}
 
 	return platform.Components{
-		Checks:  []httpx.Check{db.Check(pool)},
-		Workers: []platform.Worker{{Name: "outbox-relay", Run: relay.Run}},
-		Routes:  api.Routes,
+		Checks: []httpx.Check{db.Check(pool)},
+		Workers: []platform.Worker{
+			{Name: "outbox-relay", Run: relay.Run},
+			{Name: "renewals-consumer", Run: renewalConsumer.Run},
+		},
+		Routes: api.Routes,
 		Close: func() {
 			producer.Close()
 			pool.Close()

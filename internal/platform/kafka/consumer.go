@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,11 +34,22 @@ const (
 
 type Handler func(ctx context.Context, rec *kgo.Record) (Outcome, error)
 
+// AttemptsToOutlast is the MaxAttempts whose backoff (base, 2×base, 4×base, …) between attempts
+// adds up to more than d, for handlers that wait on something that clears after d.
+func AttemptsToOutlast(d, base time.Duration) int {
+	attempts, waited := 1, time.Duration(0)
+	for waited <= d {
+		waited += base << (attempts - 1)
+		attempts++
+	}
+	return attempts
+}
+
 type ConsumerConfig struct {
-	Brokers        string
-	Group          string
-	Topic          string
-	DLQTopic       string
+	Brokers string
+	Group   string
+	// Topics maps each consumed topic to its dead-letter topic.
+	Topics         map[string]string
 	MaxAttempts    int
 	BaseBackoff    time.Duration
 	HandlerTimeout time.Duration
@@ -73,7 +86,7 @@ func NewConsumer(cfg ConsumerConfig, handle Handler, log *slog.Logger, reg prome
 	cl, err := kgo.NewClient(
 		kgo.SeedBrokers(strings.Split(cfg.Brokers, ",")...),
 		kgo.ConsumerGroup(cfg.Group),
-		kgo.ConsumeTopics(cfg.Topic),
+		kgo.ConsumeTopics(slices.Collect(maps.Keys(cfg.Topics))...),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
 		kgo.DisableAutoCommit(),
 		kgo.BlockRebalanceOnPoll(),
@@ -317,7 +330,7 @@ func (w *partitionWorker) process(ctx context.Context, rec *kgo.Record) bool {
 
 func (w *partitionWorker) deadLetter(ctx context.Context, rec *kgo.Record, cause error, attempts int) bool {
 	dlq := &kgo.Record{
-		Topic: w.c.cfg.DLQTopic, Key: rec.Key, Value: rec.Value,
+		Topic: w.c.cfg.Topics[rec.Topic], Key: rec.Key, Value: rec.Value,
 		Headers: append(append([]kgo.RecordHeader{}, rec.Headers...),
 			kgo.RecordHeader{Key: "error", Value: []byte(cause.Error())},
 			kgo.RecordHeader{Key: "attempts", Value: []byte(strconv.Itoa(attempts))},
@@ -331,7 +344,7 @@ func (w *partitionWorker) deadLetter(ctx context.Context, rec *kgo.Record, cause
 		cancel()
 		if err == nil {
 			w.c.records.WithLabelValues(w.c.cfg.Group, "dlq").Inc()
-			w.c.log.ErrorContext(ctx, "record sent to DLQ", slog.String("dlq", w.c.cfg.DLQTopic),
+			w.c.log.ErrorContext(ctx, "record sent to DLQ", slog.String("dlq", w.c.cfg.Topics[rec.Topic]),
 				slog.Int("partition", int(rec.Partition)), slog.Int64("offset", rec.Offset), slog.Any("error", cause))
 			return true
 		}

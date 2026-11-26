@@ -59,6 +59,7 @@ type Server struct {
 	requests *prometheus.CounterVec
 
 	mu       sync.Mutex
+	scripts  map[string][]string
 	charges  map[string]*charge
 	refunds  map[string]RefundResponse
 	captures map[string]*capture
@@ -71,6 +72,7 @@ func New(cfg Config, reg prometheus.Registerer) *Server {
 			Name: "bank_sim_requests_total",
 			Help: "Requests to the simulated bank by operation and result status.",
 		}, []string{"operation", "status"}),
+		scripts:  map[string][]string{},
 		charges:  map[string]*charge{},
 		refunds:  map[string]RefundResponse{},
 		captures: map[string]*capture{},
@@ -83,6 +85,7 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/charges", s.charge)
 	mux.HandleFunc("GET /v1/charges/{attempt_id}", s.getCharge)
 	mux.HandleFunc("POST /v1/refunds", s.refund)
+	mux.HandleFunc("PUT /v1/test/cards/{token}/script", s.setScript)
 }
 
 var tokenOutcomes = map[string]string{
@@ -103,7 +106,7 @@ func (s *Server) charge(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	c, seen := s.charges[req.AttemptID]
 	if !seen {
-		c = &charge{result: decideCharge(req.CardToken), slow: req.CardToken == "tok_slow"}
+		c = s.newCharge(req.CardToken)
 		if c.result.Status == "approved" {
 			c.result.BankRef = "br_" + uuid.NewString()
 			s.captures[c.result.BankRef] = &capture{amount: req.Amount}
@@ -123,6 +126,52 @@ func (s *Server) charge(w http.ResponseWriter, r *http.Request) {
 	}
 	s.requests.WithLabelValues("charge", result.Status).Inc()
 	writeJSON(w, result)
+}
+
+var scriptOutcomes = map[string]bool{
+	"approved": true, "insufficient_funds": true, "do_not_honor": true, "stolen_card": true, "slow": true,
+}
+
+// setScript makes the token answer the listed outcomes in order, one per new charge; the last one
+// repeats. A repeated attempt_id is served from the stored result and does not use a step.
+func (s *Server) setScript(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Outcomes []string `json:"outcomes"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.Outcomes) == 0 {
+		http.Error(w, "outcomes are required", http.StatusBadRequest)
+		return
+	}
+	for _, o := range body.Outcomes {
+		if !scriptOutcomes[o] {
+			http.Error(w, "unknown outcome "+o, http.StatusBadRequest)
+			return
+		}
+	}
+	s.mu.Lock()
+	s.scripts[r.PathValue("token")] = body.Outcomes
+	s.mu.Unlock()
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// newCharge runs under s.mu.
+func (s *Server) newCharge(token string) *charge {
+	script, scripted := s.scripts[token]
+	if !scripted {
+		return &charge{result: decideCharge(token), slow: token == "tok_slow"}
+	}
+	outcome := script[0]
+	if len(script) > 1 {
+		s.scripts[token] = script[1:]
+	}
+	switch outcome {
+	case "approved":
+		return &charge{result: ChargeResponse{Status: "approved"}}
+	case "slow":
+		return &charge{result: ChargeResponse{Status: "approved"}, slow: true}
+	default:
+		return &charge{result: ChargeResponse{Status: "declined", DeclineCode: outcome}}
+	}
 }
 
 func decideCharge(token string) ChargeResponse {

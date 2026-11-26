@@ -19,6 +19,10 @@ type PaymentCreated struct {
 	Amount      money.Amount `json:"amount"`
 	CardToken   string       `json:"card_token"`
 	Description string       `json:"description,omitempty"`
+	// Absent in stage 1 events, which were all customer-initiated.
+	Initiator      Initiator  `json:"initiator,omitempty"`
+	SubscriptionID *uuid.UUID `json:"subscription_id,omitempty"`
+	RenewalID      *uuid.UUID `json:"renewal_id,omitempty"`
 }
 
 type AttemptStarted struct {

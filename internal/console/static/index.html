@@ -44,6 +44,8 @@
     <button data-tab="create" class="active">New payment</button>
     <button data-tab="list">Payments</button>
     <button data-tab="balances">Balances</button>
+    <button data-tab="subs">Subscriptions</button>
+    <button data-tab="webhooks">Webhooks</button>
   </nav>
   <div style="margin-left:auto; min-width:160px">
     <select id="merchant"><option>m_demo_1</option><option>m_demo_2</option></select>
@@ -94,6 +96,70 @@
     <table><thead><tr><th>Currency</th><th>Available</th></tr></thead><tbody id="balances"></tbody></table>
     <p class="muted">From the ledger: captured amounts minus fees and refunds. Fees are not returned on refunds.</p>
   </section>
+  <section id="tab-subs" class="hidden">
+    <div class="card">
+      <h3>New plan</h3>
+      <div class="row">
+        <div><label>Name</label><input id="plan-name" value="Pro"></div>
+        <div><label>Amount (minor units)</label><input id="plan-amount" type="number" min="1" value="999"></div>
+        <div><label>Currency</label><select id="plan-currency"><option>USD</option><option>EUR</option><option>UAH</option></select></div>
+        <div><label>Every</label><input id="plan-count" type="number" min="1" value="1"></div>
+        <div><label>Interval</label><select id="plan-interval"><option>minute</option><option>day</option><option>month</option></select></div>
+      </div>
+      <button class="primary" id="create-plan">Create plan</button>
+    </div>
+    <div class="card">
+      <h3>New subscription</h3>
+      <div class="row">
+        <div><label>Plan</label><select id="sub-plan"></select></div>
+        <div><label>Customer</label><input id="sub-customer" value="cus_42"></div>
+        <div><label>Card</label>
+          <select id="sub-card">
+            <option value="script">scripted: ok → insufficient funds → ok (retry demo)</option>
+            <option value="tok_ok">tok_ok — always approved</option>
+            <option value="tok_insufficient_funds">tok_insufficient_funds — soft declines</option>
+            <option value="tok_stolen">tok_stolen — hard decline</option>
+          </select></div>
+      </div>
+      <button class="primary" id="create-sub">Subscribe</button>
+      <pre id="sub-result" class="hidden"></pre>
+    </div>
+    <div class="card table-wrap">
+      <table>
+        <thead><tr><th>Created</th><th>Status</th><th>Amount</th><th>Paid periods</th><th>Next renewal</th><th>Id</th></tr></thead>
+        <tbody id="subs"></tbody>
+      </table>
+    </div>
+    <div class="card hidden" id="sub-detail-card">
+      <div id="sub-detail"></div>
+      <button class="primary" id="cancel-sub" style="background:var(--bad)">Cancel subscription</button>
+      <h3>Renewals</h3>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Period</th><th>Attempt</th><th>Status</th><th>Decline</th><th>Payment</th></tr></thead>
+        <tbody id="renewals"></tbody>
+      </table></div>
+    </div>
+  </section>
+
+  <section id="tab-webhooks" class="hidden">
+    <div class="card">
+      <p class="muted">Connects merchant-sim as this merchant's webhook endpoint and hands it the signing secret.</p>
+      <button class="primary" id="connect-sim">Connect merchant-sim</button>
+      <span id="endpoints" class="muted"></span>
+      <div class="row">
+        <div><label>Make merchant-sim fail the next N deliveries</label><input id="fail-next" type="number" min="0" value="2"></div>
+      </div>
+      <button class="primary" id="set-failures" style="background:var(--muted)">Apply</button>
+    </div>
+    <div class="card table-wrap">
+      <h3>Deliveries</h3>
+      <table><thead><tr><th>Created</th><th>Event</th><th>Status</th><th>Attempts</th></tr></thead><tbody id="deliveries"></tbody></table>
+    </div>
+    <div class="card table-wrap">
+      <h3>Received by merchant-sim</h3>
+      <table><thead><tr><th>At</th><th>Event</th><th>Signature</th><th>Answered</th></tr></thead><tbody id="received"></tbody></table>
+    </div>
+  </section>
 </main>
 <script>
 const $ = (id) => document.getElementById(id);
@@ -120,6 +186,8 @@ function show(tab) {
   if (tab === "list") { loadList(); timer = setInterval(loadList, 2000); }
   if (tab === "balances") { loadBalances(); timer = setInterval(loadBalances, 2000); }
   if (tab === "detail") { timer = setInterval(() => loadDetail(current), 2000); }
+  if (tab === "subs") { loadPlans(); loadSubs(); timer = setInterval(loadSubs, 2000); }
+  if (tab === "webhooks") { loadWebhooks(); timer = setInterval(loadWebhooks, 2000); }
 }
 for (const b of document.querySelectorAll("nav button")) b.onclick = () => show(b.dataset.tab);
 $("merchant").onchange = () => show("list");
@@ -187,6 +255,94 @@ async function loadBalances() {
   $("balances").innerHTML = res.body.balances.length
     ? res.body.balances.map((b) => `<tr><td>${esc(b.currency)}</td><td>${esc(fmt({ minor: b.available_minor, currency: b.currency }))}</td></tr>`).join("")
     : `<tr><td colspan="2" class="muted">No postings yet</td></tr>`;
+}
+
+const time = (t) => t ? new Date(t).toLocaleTimeString() : "—";
+let currentSub = null;
+
+$("create-plan").onclick = async () => {
+  const body = { name: $("plan-name").value, interval: $("plan-interval").value, interval_count: Number($("plan-count").value),
+                 amount: { minor: Number($("plan-amount").value), currency: $("plan-currency").value } };
+  await api("/api/billing/v1/plans", { method: "POST", body: JSON.stringify(body), headers: { "Idempotency-Key": crypto.randomUUID() } });
+  loadPlans();
+};
+
+async function loadPlans() {
+  const res = await api("/api/billing/v1/plans");
+  if (res.status !== 200) return;
+  $("sub-plan").innerHTML = res.body.plans.map((p) =>
+    `<option value="${esc(p.id)}">${esc(p.name)} — ${esc(fmt(p.amount))} every ${esc(p.interval_count)} ${esc(p.interval)}</option>`).join("");
+}
+
+$("create-sub").onclick = async () => {
+  let token = $("sub-card").value;
+  if (token === "script") {
+    token = "tok_script_" + crypto.randomUUID().slice(0, 8);
+    await api(`/api/bank-sim/v1/test/cards/${token}/script`, { method: "PUT",
+      body: JSON.stringify({ outcomes: ["approved", "insufficient_funds", "approved"] }) });
+  }
+  const body = { plan_id: $("sub-plan").value, customer_ref: $("sub-customer").value, card_token: token };
+  const res = await api("/api/billing/v1/subscriptions", { method: "POST", body: JSON.stringify(body), headers: { "Idempotency-Key": crypto.randomUUID() } });
+  $("sub-result").classList.remove("hidden");
+  $("sub-result").textContent = res.status + "\n" + JSON.stringify(res.body, null, 2);
+  loadSubs();
+};
+
+async function loadSubs() {
+  const res = await api("/api/billing/v1/subscriptions");
+  if (res.status !== 200) return;
+  $("subs").innerHTML = res.body.subscriptions.map((s) => `
+    <tr class="click" data-id="${esc(s.id)}">
+      <td>${esc(time(s.created_at))}</td><td class="s-${esc(s.status)}">${esc(s.status)}</td>
+      <td>${esc(fmt(s.amount))} / ${esc(s.interval_count)} ${esc(s.interval)}</td><td>${esc(s.paid_periods)}</td>
+      <td>${esc(time(s.next_renewal_at))}</td><td class="mono">${esc(s.id)}</td></tr>`).join("");
+  for (const tr of document.querySelectorAll("#subs tr")) tr.onclick = () => { currentSub = tr.dataset.id; loadSub(); };
+  if (currentSub) loadSub();
+}
+
+async function loadSub() {
+  const res = await api("/api/billing/v1/subscriptions/" + currentSub);
+  if (res.status !== 200) return;
+  const s = res.body;
+  $("sub-detail-card").classList.remove("hidden");
+  $("sub-detail").innerHTML = `<h2 class="s-${esc(s.status)}">${esc(s.status)}${s.end_reason ? " · " + esc(s.end_reason) : ""}</h2>
+    <p class="mono">${esc(s.id)}</p>
+    <p>Period ${esc(s.current_period.number)}: ${esc(time(s.current_period.start))} – ${esc(time(s.current_period.end))} · next renewal ${esc(time(s.next_renewal_at))}</p>`;
+  $("renewals").innerHTML = (s.renewals || []).map((r) => `
+    <tr><td>${esc(r.period)}</td><td>${esc(r.attempt)}</td><td class="s-${r.status === "captured" ? "captured" : r.status === "declined" ? "declined" : "pending"}">${esc(r.status)}</td>
+    <td>${r.decline_code ? esc(r.decline_category + "/" + r.decline_code) : ""}</td>
+    <td class="mono">${r.payment_id ? esc(r.payment_id) : ""}</td></tr>`).join("");
+}
+
+$("cancel-sub").onclick = async () => {
+  if (!currentSub) return;
+  await api(`/api/billing/v1/subscriptions/${currentSub}/cancel`, { method: "POST" });
+  loadSubs();
+};
+
+$("connect-sim").onclick = async () => {
+  const res = await api("/api/webhooks/v1/webhook-endpoints", { method: "POST",
+    body: JSON.stringify({ url: "http://merchant-sim:8080/webhooks/" + merchant() }) });
+  if (res.status !== 201) { $("endpoints").textContent = JSON.stringify(res.body); return; }
+  await api(`/api/merchant-sim/v1/endpoints/${merchant()}/secret`, { method: "PUT", body: JSON.stringify({ secret: res.body.secret }) });
+  loadWebhooks();
+};
+
+$("set-failures").onclick = () => api("/api/merchant-sim/v1/test/failures", { method: "POST", body: JSON.stringify({ next: Number($("fail-next").value) }) });
+
+async function loadWebhooks() {
+  const [eps, ds, rec] = await Promise.all([
+    api("/api/webhooks/v1/webhook-endpoints"), api("/api/webhooks/v1/webhook-deliveries?limit=50"),
+    api("/api/merchant-sim/v1/received?endpoint=" + merchant())]);
+  if (eps.status === 200) $("endpoints").textContent = eps.body.endpoints.length ? eps.body.endpoints.map((e) => e.url).join(", ") : "no endpoint yet";
+  if (ds.status === 200) $("deliveries").innerHTML = ds.body.deliveries.map((d) => `
+    <tr><td>${esc(time(d.created_at))}</td><td>${esc(d.event_type)}</td>
+    <td class="s-${d.status === "delivered" ? "captured" : d.status === "failed" ? "failed" : "pending"}">${esc(d.status)}</td>
+    <td>${d.attempts.map((a) => esc(a.http_status ?? "err")).join(" → ")}</td></tr>`).join("");
+  if (rec.status === 200) $("received").innerHTML = rec.body.received.slice().reverse().map((r) => `
+    <tr><td>${esc(time(r.at))}</td><td>${esc(r.type)}</td>
+    <td class="${r.signature_valid ? "s-captured" : "s-declined"}">${r.signature_valid ? "valid" : esc(r.signature_error)}</td>
+    <td>${esc(r.answered_status)}</td></tr>`).join("");
 }
 </script>
 </body>

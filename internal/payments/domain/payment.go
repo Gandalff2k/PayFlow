@@ -18,6 +18,14 @@ const (
 	StatusRefunded          Status = "refunded"
 )
 
+// Initiator: customer-initiated (the cardholder is present) or merchant-initiated (renewals).
+type Initiator string
+
+const (
+	InitiatorCustomer Initiator = "customer"
+	InitiatorMerchant Initiator = "merchant"
+)
+
 type AttemptStatus string
 
 const (
@@ -81,12 +89,16 @@ type Payment struct {
 	Amount      money.Amount
 	CardToken   string
 	Description string
-	Status      Status
-	Attempt     Attempt
-	Fee         money.Amount
-	Refunded    money.Amount
-	Refunds     []Refund
-	Version     int
+	Initiator   Initiator
+	// SubscriptionID and RenewalID are set for renewals; uuid.Nil otherwise.
+	SubscriptionID uuid.UUID
+	RenewalID      uuid.UUID
+	Status         Status
+	Attempt        Attempt
+	Fee            money.Amount
+	Refunded       money.Amount
+	Refunds        []Refund
+	Version        int
 }
 
 func (p Payment) Exists() bool { return p.Version > 0 }

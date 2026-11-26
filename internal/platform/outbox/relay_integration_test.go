@@ -244,7 +244,8 @@ func (z *zombieProducer) ProduceSync(ctx context.Context, rs ...*kgo.Record) kgo
 	return z.real.ProduceSync(ctx, rs...)
 }
 
-// The case ADR 0005 accepts: a relay loses its Postgres connection while its produce is in flight,
+//	a relay loses its Postgres connection while its produce is in flight,
+//
 // another relay publishes the key's events, then the zombie's record lands as a late duplicate.
 // First deliveries stay in order and nothing is lost.
 func TestZombieRelayDeliversOnlyALateDuplicate(t *testing.T) {

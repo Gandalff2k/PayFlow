@@ -59,10 +59,14 @@ type PaymentJSON struct {
 	Refunded    money.Amount    `json:"refunded"`
 	Decline     *domain.Decline `json:"decline"`
 	Description string          `json:"description,omitempty"`
-	Refunds     []RefundJSON    `json:"refunds"`
-	CreatedAt   time.Time       `json:"created_at"`
-	UpdatedAt   time.Time       `json:"updated_at"`
-	Timeline    []TimelineEntry `json:"timeline,omitempty"`
+	Initiator   string          `json:"initiator"`
+	// Renewals only.
+	SubscriptionID *uuid.UUID      `json:"subscription_id,omitempty"`
+	RenewalID      *uuid.UUID      `json:"renewal_id,omitempty"`
+	Refunds        []RefundJSON    `json:"refunds"`
+	CreatedAt      time.Time       `json:"created_at"`
+	UpdatedAt      time.Time       `json:"updated_at"`
+	Timeline       []TimelineEntry `json:"timeline,omitempty"`
 }
 
 type RefundJSON struct {
@@ -88,6 +92,7 @@ func (s snapshot) paymentJSON() PaymentJSON {
 	out := PaymentJSON{
 		ID: p.ID, MerchantID: p.MerchantID, Status: p.Status, Amount: p.Amount,
 		Refunded: p.Refunded, Decline: p.Attempt.Decline, Description: p.Description,
+		Initiator: string(p.Initiator), SubscriptionID: optionalID(p.SubscriptionID), RenewalID: optionalID(p.RenewalID),
 		Refunds: []RefundJSON{}, CreatedAt: s.createdAt, UpdatedAt: s.updatedAt,
 	}
 	if p.Status != domain.StatusProcessing && p.Status != domain.StatusDeclined {
