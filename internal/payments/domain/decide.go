@@ -34,16 +34,41 @@ type Pricing struct {
 	FixedMinor int64
 }
 
+// The attempt commands name the attempt they report on and are refused for any other: a late
+// answer about an older attempt never lands on a newer one.
 type RecordApproval struct {
-	BankRef string
-	Pricing Pricing
+	AttemptID uuid.UUID
+	BankRef   string
+	Pricing   Pricing
 }
 
+// RecordDecline with Next fails over to that attempt when the code allows it and the attempt was
+// answered directly (not through an inquiry); otherwise the payment is declined.
 type RecordDecline struct {
-	Code string
+	AttemptID uuid.UUID
+	Code      string
+	Next      *NextAttempt
 }
 
-type RecordTimeout struct{}
+type NextAttempt struct {
+	AttemptID uuid.UUID
+	Bank      string
+}
+
+type RecordTimeout struct {
+	AttemptID uuid.UUID
+}
+
+// RecordInquiry records an inquiry the bank could not answer; Reverse when it was the last one.
+type RecordInquiry struct {
+	AttemptID uuid.UUID
+	Result    string
+	Reverse   bool
+}
+
+type RecordReversal struct {
+	AttemptID uuid.UUID
+}
 
 // StartRefund with a nil Amount refunds whatever is left.
 type StartRefund struct {
@@ -63,6 +88,8 @@ func (Create) commandName() string             { return "Create" }
 func (RecordApproval) commandName() string     { return "RecordApproval" }
 func (RecordDecline) commandName() string      { return "RecordDecline" }
 func (RecordTimeout) commandName() string      { return "RecordTimeout" }
+func (RecordInquiry) commandName() string      { return "RecordInquiry" }
+func (RecordReversal) commandName() string     { return "RecordReversal" }
 func (StartRefund) commandName() string        { return "StartRefund" }
 func (RecordRefundResult) commandName() string { return "RecordRefundResult" }
 
@@ -76,19 +103,31 @@ func Decide(p Payment, cmd Command) ([]Event, error) {
 	case RecordApproval:
 		return decideApproval(p, c)
 	case RecordDecline:
-		if err := requireAttemptStarted(p, c); err != nil {
-			return nil, err
-		}
-		decline := Decline{Category: CategorizeDecline(c.Code), Code: c.Code, Bank: p.Attempt.Bank}
-		return []Event{
-			AttemptDeclined{AttemptID: p.Attempt.ID, Decline: decline},
-			PaymentDeclined{Decline: decline},
-		}, nil
+		return decideDecline(p, c)
 	case RecordTimeout:
-		if err := requireAttemptStarted(p, c); err != nil {
+		if err := requireAttempt(p, c, c.AttemptID, AttemptStatusStarted); err != nil {
 			return nil, err
 		}
-		return []Event{AttemptTimedOut{AttemptID: p.Attempt.ID}}, nil
+		return []Event{AttemptTimedOut(c)}, nil
+	case RecordInquiry:
+		a := p.Attempt()
+		if err := requireAttempt(p, c, c.AttemptID, AttemptStatusStarted, AttemptStatusTimedOut); err != nil {
+			return nil, err
+		}
+		events := []Event{InquiryInconclusive{AttemptID: a.ID, Number: a.Inquiries + 1, Result: c.Result}}
+		if c.Reverse {
+			events = append(events, ReversalStarted{AttemptID: a.ID})
+		}
+		return events, nil
+	case RecordReversal:
+		a := p.Attempt()
+		if err := requireAttempt(p, c, c.AttemptID, AttemptStatusReversing); err != nil {
+			return nil, err
+		}
+		return []Event{
+			AttemptReversed{AttemptID: a.ID},
+			PaymentDeclined{Decline: Decline{Category: DeclineSoft, Code: CodeBankTimeout, Bank: a.Bank}},
+		}, nil
 	case StartRefund:
 		return decideStartRefund(p, c)
 	case RecordRefundResult:
@@ -121,7 +160,7 @@ func decideCreate(p Payment, c Create) ([]Event, error) {
 }
 
 func decideApproval(p Payment, c RecordApproval) ([]Event, error) {
-	if err := requireAttemptStarted(p, c); err != nil {
+	if err := requireAttempt(p, c, c.AttemptID, AttemptStatusStarted, AttemptStatusTimedOut); err != nil {
 		return nil, err
 	}
 	fee, err := money.Fee(p.Amount, c.Pricing.BPS, c.Pricing.FixedMinor)
@@ -129,9 +168,27 @@ func decideApproval(p Payment, c RecordApproval) ([]Event, error) {
 		return nil, fmt.Errorf("fee: %w", err)
 	}
 	return []Event{
-		AttemptApproved{AttemptID: p.Attempt.ID, BankRef: c.BankRef},
+		AttemptApproved{AttemptID: c.AttemptID, BankRef: c.BankRef},
 		PaymentCaptured{Amount: p.Amount, Fee: fee},
 	}, nil
+}
+
+func decideDecline(p Payment, c RecordDecline) ([]Event, error) {
+	a := p.Attempt()
+	if err := requireAttempt(p, c, c.AttemptID, AttemptStatusStarted, AttemptStatusTimedOut); err != nil {
+		return nil, err
+	}
+	decline := Decline{Category: CategorizeDecline(c.Code), Code: c.Code, Bank: a.Bank}
+	declined := AttemptDeclined{AttemptID: a.ID, Decline: decline}
+	// After a timeout or an inquiry (a crashed attempt is inquired while still started) the time
+	// budget is spent, so the decline is final.
+	if c.Next != nil && FailsOver(c.Code) && a.Status == AttemptStatusStarted && a.Inquiries == 0 {
+		if slices.Contains(p.TriedBanks(), c.Next.Bank) {
+			return nil, fmt.Errorf("%w: bank %s already tried", ErrInvalidTransition, c.Next.Bank)
+		}
+		return []Event{declined, AttemptStarted{AttemptID: c.Next.AttemptID, Bank: c.Next.Bank}}, nil
+	}
+	return []Event{declined, PaymentDeclined{Decline: decline}}, nil
 }
 
 func decideStartRefund(p Payment, c StartRefund) ([]Event, error) {
@@ -176,19 +233,35 @@ func decideRefundResult(p Payment, c RecordRefundResult) ([]Event, error) {
 	return []Event{RefundFailed{RefundID: r.ID, Code: c.FailureCode}}, nil
 }
 
-func requireAttemptStarted(p Payment, cmd Command) error {
-	if p.Attempt.Status != AttemptStatusStarted {
-		return fmt.Errorf("%w: %s with attempt %s", ErrInvalidTransition, cmd.commandName(), p.Attempt.Status)
+func requireAttempt(p Payment, cmd Command, id uuid.UUID, allowed ...AttemptStatus) error {
+	a := p.Attempt()
+	if a.ID != id {
+		return fmt.Errorf("%w: %s for attempt %s, current is %s", ErrInvalidTransition, cmd.commandName(), id, a.ID)
+	}
+	if !slices.Contains(allowed, a.Status) {
+		return fmt.Errorf("%w: %s with attempt %s", ErrInvalidTransition, cmd.commandName(), a.Status)
 	}
 	return nil
 }
 
 func CategorizeDecline(code string) DeclineCategory {
 	switch code {
-	case "insufficient_funds", "do_not_honor":
+	case "insufficient_funds", "do_not_honor", "processing_error", CodeBankUnreachable, CodeBankTimeout:
 		return DeclineSoft
 	default:
 		return DeclineHard
+	}
+}
+
+// FailsOver lists the declines another bank may not give: the bank's own failure, or a generic
+// refusal that is often its routing or risk setting. An issuer's answer such as insufficient
+// funds is the same through every acquirer.
+func FailsOver(code string) bool {
+	switch code {
+	case "do_not_honor", "processing_error", CodeBankUnreachable:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -217,21 +290,33 @@ func Apply(p Payment, e Event) Payment {
 		p.Fee = money.Zero(ev.Amount.Currency)
 		p.Refunded = money.Zero(ev.Amount.Currency)
 	case AttemptStarted:
-		p.Attempt = Attempt{ID: ev.AttemptID, Bank: ev.Bank, Status: AttemptStatusStarted}
+		p.Attempts = append(slices.Clone(p.Attempts), Attempt{ID: ev.AttemptID, Bank: ev.Bank, Status: AttemptStatusStarted})
 	case AttemptApproved:
-		p.Attempt.Status = AttemptStatusApproved
-		p.Attempt.BankRef = ev.BankRef
+		p.Attempts = updateAttempt(p.Attempts, ev.AttemptID, func(a *Attempt) {
+			a.Status = AttemptStatusApproved
+			a.BankRef = ev.BankRef
+		})
 	case AttemptDeclined:
-		p.Attempt.Status = AttemptStatusDeclined
-		decline := ev.Decline
-		p.Attempt.Decline = &decline
+		p.Attempts = updateAttempt(p.Attempts, ev.AttemptID, func(a *Attempt) {
+			a.Status = AttemptStatusDeclined
+			decline := ev.Decline
+			a.Decline = &decline
+		})
 	case AttemptTimedOut:
-		p.Attempt.Status = AttemptStatusTimedOut
+		p.Attempts = updateAttempt(p.Attempts, ev.AttemptID, func(a *Attempt) { a.Status = AttemptStatusTimedOut })
+	case InquiryInconclusive:
+		p.Attempts = updateAttempt(p.Attempts, ev.AttemptID, func(a *Attempt) { a.Inquiries = ev.Number })
+	case ReversalStarted:
+		p.Attempts = updateAttempt(p.Attempts, ev.AttemptID, func(a *Attempt) { a.Status = AttemptStatusReversing })
+	case AttemptReversed:
+		p.Attempts = updateAttempt(p.Attempts, ev.AttemptID, func(a *Attempt) { a.Status = AttemptStatusReversed })
 	case PaymentCaptured:
 		p.Status = StatusCaptured
 		p.Fee = ev.Fee
 	case PaymentDeclined:
 		p.Status = StatusDeclined
+		decline := ev.Decline
+		p.Decline = &decline
 	case RefundStarted:
 		p.Refunds = append(slices.Clone(p.Refunds), Refund{
 			ID: ev.RefundID, Amount: ev.Amount, Reason: ev.Reason, Status: RefundStatusPending,
@@ -257,7 +342,18 @@ func Apply(p Payment, e Event) Payment {
 	return p
 }
 
-// updateRefund copies the slice so a Payment value never shares refunds with an older version.
+// updateAttempt and updateRefund copy the slice so a Payment value never shares it with an older
+// version.
+func updateAttempt(attempts []Attempt, id uuid.UUID, change func(*Attempt)) []Attempt {
+	out := slices.Clone(attempts)
+	for i := range out {
+		if out[i].ID == id {
+			change(&out[i])
+		}
+	}
+	return out
+}
+
 func updateRefund(refunds []Refund, id uuid.UUID, change func(*Refund)) []Refund {
 	out := slices.Clone(refunds)
 	for i := range out {

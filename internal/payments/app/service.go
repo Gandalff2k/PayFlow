@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/Gandalff2k/PayFlow/internal/payments/bank"
 	"github.com/Gandalff2k/PayFlow/internal/payments/domain"
@@ -24,24 +25,48 @@ import (
 
 type Bank interface {
 	Charge(ctx context.Context, attemptID uuid.UUID, cardToken string, amount money.Amount) (bank.ChargeResult, error)
+	Inquire(ctx context.Context, attemptID uuid.UUID) (bank.InquiryResult, error)
+	Reverse(ctx context.Context, attemptID uuid.UUID) error
 	Refund(ctx context.Context, refundID uuid.UUID, bankRef string, amount money.Amount) (bank.RefundResult, error)
 }
 
 type Config struct {
-	BankName         string
+	Routes           bank.Routes
 	Pricing          domain.Pricing
 	IdempotencyLease time.Duration
+	// PaymentBudget bounds all attempts of one request, counted from the payment's creation.
+	PaymentBudget time.Duration
+	// InquirySchedule holds the delay before each inquiry after a timeout; when it runs out the
+	// attempt is reversed.
+	InquirySchedule []time.Duration
 }
+
+// A failover attempt shorter than this would mostly time out, and a timeout cannot fail over.
+const minAttemptTime = time.Second
 
 type Service struct {
-	pool *pgxpool.Pool
-	bank Bank
-	idem idempotency.Store
-	cfg  Config
+	pool  *pgxpool.Pool
+	banks map[string]Bank
+	idem  idempotency.Store
+	cfg   Config
+	now   func() time.Time
+
+	attempts  *prometheus.CounterVec
+	failovers *prometheus.CounterVec
 }
 
-func NewService(pool *pgxpool.Pool, b Bank, cfg Config) *Service {
-	return &Service{pool: pool, bank: b, idem: idempotency.Store{Lease: cfg.IdempotencyLease}, cfg: cfg}
+func NewService(pool *pgxpool.Pool, banks map[string]Bank, cfg Config, reg prometheus.Registerer) *Service {
+	s := &Service{
+		pool: pool, banks: banks, idem: idempotency.Store{Lease: cfg.IdempotencyLease}, cfg: cfg, now: time.Now,
+		attempts: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "payments_attempts_total", Help: "Charge attempts by bank and outcome.",
+		}, []string{"bank", "outcome"}),
+		failovers: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "payments_failovers_total", Help: "Failovers from one bank to the next.",
+		}, []string{"from", "to"}),
+	}
+	reg.MustRegister(s.attempts, s.failovers)
+	return s
 }
 
 // Response is what the merchant gets and what the idempotency key replays. Outcome labels metrics
@@ -125,9 +150,13 @@ func (s *Service) createPayment(ctx context.Context, tx pgx.Tx, req ChargeReques
 	if err != nil || claim.Outcome != idempotency.Acquired {
 		return claim, snapshot{}, err
 	}
+	firstBank, ok := s.cfg.Routes.Next(req.Amount.Currency, nil)
+	if !ok {
+		return claim, snapshot{}, fmt.Errorf("no bank route for %s", req.Amount.Currency.Code())
+	}
 	events, err := domain.Decide(domain.Payment{}, domain.Create{
 		PaymentID: paymentID, AttemptID: attemptID, MerchantID: req.MerchantID, Amount: req.Amount,
-		CardToken: req.CardToken, Description: req.Description, Bank: s.cfg.BankName,
+		CardToken: req.CardToken, Description: req.Description, Bank: firstBank,
 		Initiator: req.Initiator, SubscriptionID: req.SubscriptionID, RenewalID: req.RenewalID,
 	})
 	if err != nil {
@@ -138,36 +167,82 @@ func (s *Service) createPayment(ctx context.Context, tx pgx.Tx, req ChargeReques
 		return claim, snapshot{}, err
 	}
 	created := newSnapshot(appended)
-	return claim, created, project(ctx, tx, created)
+	if err = project(ctx, tx, created); err != nil {
+		return claim, snapshot{}, err
+	}
+	return claim, created, s.syncChecks(ctx, tx, created.payment, appended)
 }
 
 // continueCharge is both the normal path after the payment is created and the recovery point for
 // a key taken over from a crashed request: the bank is called with the attempt id already stored,
-// so a charge the bank already made is returned, not repeated.
+// so a charge the bank already made is returned, not repeated. Each failover is committed before
+// the next bank is called, so a crash resumes at the attempt in flight.
 func (s *Service) continueCharge(ctx context.Context, merchantID, key string, snap snapshot) (Response, error) {
-	p := snap.payment
-	if !p.Exists() {
+	if !snap.payment.Exists() {
 		return Response{}, fmt.Errorf("idempotency key %s points to missing payment", key)
 	}
-	if p.Attempt.Status != domain.AttemptStatusStarted {
-		return s.finish(ctx, merchantID, key, renderCharge(snap))
-	}
-
 	work, cancel := s.detached(ctx)
 	defer cancel()
-	result, err := s.bank.Charge(work, p.Attempt.ID, p.CardToken, p.Amount)
-	var cmd domain.Command
-	switch {
-	case errors.Is(err, bank.ErrOutcomeUnknown):
-		cmd = domain.RecordTimeout{}
-	case err != nil:
-		return Response{}, err
-	case result.Approved:
-		cmd = domain.RecordApproval{BankRef: result.BankRef, Pricing: s.cfg.Pricing}
-	default:
-		cmd = domain.RecordDecline{Code: result.DeclineCode}
+	budgetEnd := snap.createdAt.Add(s.cfg.PaymentBudget)
+	for firstCall := true; ; firstCall = false {
+		a := snap.payment.Attempt()
+		if a.Status != domain.AttemptStatusStarted {
+			return s.finish(work, merchantID, key, renderCharge(snap))
+		}
+		callCtx, callCancel := context.WithCancel(work)
+		if !firstCall {
+			// The client caps every call at BANK_TIMEOUT; a failover attempt also stops at the
+			// end of the budget.
+			callCtx, callCancel = context.WithDeadline(work, budgetEnd)
+		}
+		cmd, err := s.chargeAttempt(callCtx, snap.payment, a, budgetEnd)
+		callCancel()
+		if err != nil {
+			return Response{}, err
+		}
+		var resp Response
+		if snap, resp, err = s.record(work, merchantID, key, snap.payment.ID, cmd, renderCharge); err != nil || resp.Status != 0 {
+			return resp, err
+		}
 	}
-	return s.record(work, merchantID, key, p.ID, cmd, renderCharge)
+}
+
+func (s *Service) chargeAttempt(ctx context.Context, p domain.Payment, a domain.Attempt, budgetEnd time.Time) (domain.Command, error) {
+	b, ok := s.banks[a.Bank]
+	if !ok {
+		return nil, fmt.Errorf("attempt %s: unknown bank %s", a.ID, a.Bank)
+	}
+	result, err := b.Charge(ctx, a.ID, p.CardToken, p.Amount)
+	var code string
+	switch {
+	case errors.Is(err, bank.ErrNotSent):
+		s.attempts.WithLabelValues(a.Bank, "unreachable").Inc()
+		code = domain.CodeBankUnreachable
+	case errors.Is(err, bank.ErrOutcomeUnknown):
+		s.attempts.WithLabelValues(a.Bank, "timed_out").Inc()
+		return domain.RecordTimeout{AttemptID: a.ID}, nil
+	case err != nil:
+		return nil, err
+	case result.Approved:
+		s.attempts.WithLabelValues(a.Bank, "approved").Inc()
+		return domain.RecordApproval{AttemptID: a.ID, BankRef: result.BankRef, Pricing: s.cfg.Pricing}, nil
+	default:
+		s.attempts.WithLabelValues(a.Bank, string(domain.CategorizeDecline(result.DeclineCode))+"_declined").Inc()
+		code = result.DeclineCode
+	}
+	cmd := domain.RecordDecline{AttemptID: a.ID, Code: code}
+	if !domain.FailsOver(code) || budgetEnd.Sub(s.now()) < minAttemptTime {
+		return cmd, nil
+	}
+	if nextBank, found := s.cfg.Routes.Next(p.Amount.Currency, p.TriedBanks()); found {
+		id, idErr := uuid.NewV7()
+		if idErr != nil {
+			return nil, fmt.Errorf("attempt id: %w", idErr)
+		}
+		cmd.Next = &domain.NextAttempt{AttemptID: id, Bank: nextBank}
+		s.failovers.WithLabelValues(a.Bank, nextBank).Inc()
+	}
+	return cmd, nil
 }
 
 var errRollback = errors.New("rollback")
@@ -261,7 +336,10 @@ func (s *Service) startRefund(ctx context.Context, tx pgx.Tx, req RefundRequest,
 		return out, err
 	}
 	out.started = newSnapshot(append(current.records, appended...))
-	return out, project(ctx, tx, out.started)
+	if err = project(ctx, tx, out.started); err != nil {
+		return out, err
+	}
+	return out, s.syncChecks(ctx, tx, out.started.payment, appended)
 }
 
 func (s *Service) continueRefund(ctx context.Context, merchantID, key string, snap snapshot, refundID uuid.UUID) (Response, error) {
@@ -276,51 +354,70 @@ func (s *Service) continueRefund(ctx context.Context, merchantID, key string, sn
 
 	work, cancel := s.detached(ctx)
 	defer cancel()
-	result, err := s.bank.Refund(work, r.ID, snap.payment.Attempt.BankRef, r.Amount)
-	switch {
-	case errors.Is(err, bank.ErrOutcomeUnknown):
-		// The refund stays pending until stage 3's inquiry learns the outcome.
-		return s.finish(work, merchantID, key, render(snap))
-	case err != nil:
+	cmd, err := s.refundAttempt(work, snap.payment, r)
+	if errors.Is(err, errRefundUnknown) {
+		resp := render(snap)
+		return resp, db.InTx(work, s.pool, func(tx pgx.Tx) error {
+			if moveErr := s.resendLater(work, tx, r.ID, s.cfg.InquirySchedule[0]); moveErr != nil {
+				return moveErr
+			}
+			return s.idem.Complete(work, tx, merchantID, key, resp.Status, resp.Body)
+		})
+	}
+	if err != nil {
 		return Response{}, err
 	}
-	return s.record(work, merchantID, key, snap.payment.ID, domain.RecordRefundResult{
-		RefundID: r.ID, Completed: result.Completed, BankRef: result.BankRef, FailureCode: result.FailureCode,
-	}, render)
+	_, resp, err := s.record(work, merchantID, key, snap.payment.ID, cmd, render)
+	return resp, err
 }
 
-// record applies a bank result: decide, append, project, outbox and the idempotent response, all
-// in one transaction.
-func (s *Service) record(ctx context.Context, merchantID, key string, paymentID uuid.UUID, cmd domain.Command, render func(snapshot) Response) (Response, error) {
+var errRefundUnknown = errors.New("refund outcome unknown")
+
+// refundAttempt sends the refund; errRefundUnknown means it must be sent again with the same id.
+func (s *Service) refundAttempt(ctx context.Context, p domain.Payment, r domain.Refund) (domain.Command, error) {
+	approved, ok := p.ApprovedAttempt()
+	if !ok {
+		return nil, fmt.Errorf("refund %s of payment %s without an approved attempt", r.ID, p.ID)
+	}
+	b, ok := s.banks[approved.Bank]
+	if !ok {
+		return nil, fmt.Errorf("refund %s: unknown bank %s", r.ID, approved.Bank)
+	}
+	result, err := b.Refund(ctx, r.ID, approved.BankRef, r.Amount)
+	switch {
+	case errors.Is(err, bank.ErrOutcomeUnknown), errors.Is(err, bank.ErrNotSent):
+		return nil, fmt.Errorf("%w: %w", errRefundUnknown, err)
+	case err != nil:
+		return nil, err
+	}
+	return domain.RecordRefundResult{
+		RefundID: r.ID, Completed: result.Completed, BankRef: result.BankRef, FailureCode: result.FailureCode,
+	}, nil
+}
+
+// record applies a bank result in one transaction: applyCommand plus the idempotent response.
+// While the payment has an attempt in flight (a failover was just recorded) the request is not
+// over, so nothing is stored under the key and resp.Status is 0.
+func (s *Service) record(ctx context.Context, merchantID, key string, paymentID uuid.UUID, cmd domain.Command, render func(snapshot) Response) (snapshot, Response, error) {
 	for range 2 {
-		var resp Response
+		var (
+			next snapshot
+			resp Response
+		)
 		err := db.InTx(ctx, s.pool, func(tx pgx.Tx) error {
-			current, err := loadSnapshot(ctx, tx, paymentID)
-			if err != nil {
-				return err
-			}
-			events, err := domain.Decide(current.payment, cmd)
+			var err error
+			next, err = s.applyCommand(ctx, tx, paymentID, func(domain.Payment) domain.Command { return cmd })
 			if errors.Is(err, domain.ErrInvalidTransition) {
-				// A request that took this key over after our lease expired recorded it first.
-				resp = render(current)
+				// Another request (one that took this key over after our lease) or the recovery
+				// worker recorded it first.
+				if next.payment.Attempt().Status == domain.AttemptStatusStarted {
+					resp = inProgressResponse()
+					return nil
+				}
+				resp = render(next)
 				return s.idem.Complete(ctx, tx, merchantID, key, resp.Status, resp.Body)
 			}
-			if err != nil {
-				return err
-			}
-			appended, err := eventstore.Append(ctx, tx, paymentID, current.payment.Version, events, metadata(merchantID, paymentID))
-			if err != nil {
-				return err
-			}
-			next := newSnapshot(append(current.records, appended...))
-			if err = project(ctx, tx, next); err != nil {
-				return err
-			}
-			msgs, err := integrationMessages(next.payment, appended)
-			if err != nil {
-				return err
-			}
-			if err := outbox.Write(ctx, tx, msgs...); err != nil {
+			if err != nil || next.payment.Attempt().Status == domain.AttemptStatusStarted {
 				return err
 			}
 			resp = render(next)
@@ -329,9 +426,44 @@ func (s *Service) record(ctx context.Context, merchantID, key string, paymentID 
 		if errors.Is(err, eventstore.ErrVersionConflict) {
 			continue
 		}
-		return resp, err
+		return next, resp, err
 	}
-	return inProgressResponse(), nil
+	return snapshot{}, inProgressResponse(), nil
+}
+
+// applyCommand is every change to an existing payment: lock its bank checks, decide, append,
+// project, keep bank checks in step with the events, write the outbox. The command is built from
+// the current state, for callers (the recovery worker) whose command depends on it. On
+// ErrInvalidTransition it returns the current snapshot.
+func (s *Service) applyCommand(ctx context.Context, tx pgx.Tx, paymentID uuid.UUID, build func(domain.Payment) domain.Command) (snapshot, error) {
+	// Check rows first, the order the recovery worker uses, so the two never deadlock.
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM bank_checks WHERE payment_id = $1 FOR UPDATE`, paymentID); err != nil {
+		return snapshot{}, fmt.Errorf("lock bank checks: %w", err)
+	}
+	current, err := loadSnapshot(ctx, tx, paymentID)
+	if err != nil {
+		return snapshot{}, err
+	}
+	events, err := domain.Decide(current.payment, build(current.payment))
+	if err != nil {
+		return current, err
+	}
+	appended, err := eventstore.Append(ctx, tx, paymentID, current.payment.Version, events, metadata(current.payment.MerchantID, paymentID))
+	if err != nil {
+		return snapshot{}, err
+	}
+	next := newSnapshot(append(current.records, appended...))
+	if err = project(ctx, tx, next); err != nil {
+		return snapshot{}, err
+	}
+	if err = s.syncChecks(ctx, tx, next.payment, appended); err != nil {
+		return snapshot{}, err
+	}
+	msgs, err := integrationMessages(next.payment, appended)
+	if err != nil {
+		return snapshot{}, err
+	}
+	return next, outbox.Write(ctx, tx, msgs...)
 }
 
 // detached outlives the merchant's request, so hanging up does not cut the bank call or the write
@@ -391,7 +523,7 @@ func inProgressResponse() Response {
 }
 
 // refundRejection maps a domain refusal to the API; stored=false for conditions that clear by
-// themselves (a pending refund finishes, a processing payment is resolved by stage 3's inquiry),
+// themselves (a pending refund finishes, a processing payment is resolved by inquiry),
 // so a retry with the same key can succeed later.
 func refundRejection(err error, status domain.Status) (resp Response, stored, ok bool) {
 	switch {

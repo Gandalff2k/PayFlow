@@ -35,7 +35,8 @@ func newPayment(t *testing.T, minor int64) Payment {
 
 func captured(t *testing.T, minor int64) Payment {
 	t.Helper()
-	return mustDecide(t, newPayment(t, minor), RecordApproval{BankRef: "ref_1", Pricing: pricing})
+	p := newPayment(t, minor)
+	return mustDecide(t, p, RecordApproval{AttemptID: p.Attempt().ID, BankRef: "ref_1", Pricing: pricing})
 }
 
 func amount(minor int64) *money.Amount {
@@ -43,37 +44,142 @@ func amount(minor int64) *money.Amount {
 	return &a
 }
 
+func next(bank string) *NextAttempt { return &NextAttempt{AttemptID: uuid.New(), Bank: bank} }
+
 func TestCaptureFlow(t *testing.T) {
 	p := newPayment(t, 1099)
-	if p.Status != StatusProcessing || p.Attempt.Status != AttemptStatusStarted || p.Version != 2 {
+	if p.Status != StatusProcessing || p.Attempt().Status != AttemptStatusStarted || p.Version != 2 {
 		t.Fatalf("after create: %+v", p)
 	}
-	p = mustDecide(t, p, RecordApproval{BankRef: "ref_1", Pricing: pricing})
-	if p.Status != StatusCaptured || p.Fee != money.New(62, money.USD) || p.Attempt.BankRef != "ref_1" {
+	id := p.Attempt().ID
+	p = mustDecide(t, p, RecordApproval{AttemptID: id, BankRef: "ref_1", Pricing: pricing})
+	if p.Status != StatusCaptured || p.Fee != money.New(62, money.USD) || p.Attempt().BankRef != "ref_1" {
 		t.Fatalf("after approval: %+v", p)
 	}
-	if _, err := Decide(p, RecordApproval{BankRef: "again", Pricing: pricing}); !errors.Is(err, ErrInvalidTransition) {
+	if _, err := Decide(p, RecordApproval{AttemptID: id, BankRef: "again", Pricing: pricing}); !errors.Is(err, ErrInvalidTransition) {
 		t.Fatalf("second approval: %v", err)
 	}
 }
 
 func TestDeclineFlow(t *testing.T) {
-	p := mustDecide(t, newPayment(t, 1000), RecordDecline{Code: "stolen_card"})
-	if p.Status != StatusDeclined || p.Attempt.Decline == nil || p.Attempt.Decline.Category != DeclineHard {
-		t.Fatalf("after decline: %+v", p)
+	p := newPayment(t, 1000)
+	p = mustDecide(t, p, RecordDecline{AttemptID: p.Attempt().ID, Code: "stolen_card", Next: next("bank_b")})
+	if p.Status != StatusDeclined || p.Decline == nil || p.Decline.Category != DeclineHard || len(p.Attempts) != 1 {
+		t.Fatalf("hard decline must not fail over: %+v", p)
 	}
 	if _, err := Decide(p, StartRefund{RefundID: uuid.New()}); !errors.Is(err, ErrNotRefundable) {
 		t.Fatalf("refund of declined: %v", err)
 	}
 }
 
-func TestTimeoutKeepsProcessing(t *testing.T) {
-	p := mustDecide(t, newPayment(t, 1000), RecordTimeout{})
-	if p.Status != StatusProcessing || p.Attempt.Status != AttemptStatusTimedOut {
+func TestFailover(t *testing.T) {
+	cases := []struct {
+		code     string
+		failover bool
+	}{
+		{"do_not_honor", true},
+		{"processing_error", true},
+		{CodeBankUnreachable, true},
+		{"insufficient_funds", false},
+		{"stolen_card", false},
+		{"unknown_code", false},
+	}
+	for _, c := range cases {
+		t.Run(c.code, func(t *testing.T) {
+			p := newPayment(t, 1000)
+			p = mustDecide(t, p, RecordDecline{AttemptID: p.Attempt().ID, Code: c.code, Next: next("bank_b")})
+			if failedOver := len(p.Attempts) == 2; failedOver != c.failover {
+				t.Fatalf("failover %v, want %v: %+v", failedOver, c.failover, p)
+			}
+			if c.failover && (p.Status != StatusProcessing || p.Attempt().Bank != "bank_b" || p.Attempts[0].Decline.Code != c.code) {
+				t.Fatalf("after failover: %+v", p)
+			}
+		})
+	}
+}
+
+func TestFailoverEndsWithoutNextOrOnATriedBank(t *testing.T) {
+	p := newPayment(t, 1000)
+	if _, err := Decide(p, RecordDecline{AttemptID: p.Attempt().ID, Code: "do_not_honor", Next: next("bank_a")}); !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("same bank twice: %v", err)
+	}
+	p = mustDecide(t, p, RecordDecline{AttemptID: p.Attempt().ID, Code: "do_not_honor", Next: next("bank_b")})
+	p = mustDecide(t, p, RecordDecline{AttemptID: p.Attempt().ID, Code: "do_not_honor"})
+	if p.Status != StatusDeclined || p.Decline.Bank != "bank_b" || len(p.Attempts) != 2 {
+		t.Fatalf("out of banks: %+v", p)
+	}
+}
+
+func TestCommandForAnOlderAttemptIsRefused(t *testing.T) {
+	p := newPayment(t, 1000)
+	first := p.Attempt().ID
+	p = mustDecide(t, p, RecordDecline{AttemptID: first, Code: "do_not_honor", Next: next("bank_b")})
+	if _, err := Decide(p, RecordApproval{AttemptID: first, Pricing: pricing}); !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("approval of the declined attempt: %v", err)
+	}
+}
+
+func TestTimeoutThenInquiry(t *testing.T) {
+	p := newPayment(t, 1000)
+	id := p.Attempt().ID
+	p = mustDecide(t, p, RecordTimeout{AttemptID: id})
+	if p.Status != StatusProcessing || p.Attempt().Status != AttemptStatusTimedOut {
 		t.Fatalf("after timeout: %+v", p)
 	}
-	if _, err := Decide(p, RecordApproval{Pricing: pricing}); !errors.Is(err, ErrInvalidTransition) {
-		t.Fatalf("approval after timeout is stage 3's inquiry: %v", err)
+	p = mustDecide(t, p, RecordInquiry{AttemptID: id, Result: "pending"})
+	if p.Attempt().Inquiries != 1 {
+		t.Fatalf("inquiries: %+v", p.Attempt())
+	}
+
+	approved := mustDecide(t, p, RecordApproval{AttemptID: id, BankRef: "late", Pricing: pricing})
+	if approved.Status != StatusCaptured {
+		t.Fatalf("late approval: %+v", approved)
+	}
+	declined := mustDecide(t, p, RecordDecline{AttemptID: id, Code: "do_not_honor", Next: next("bank_b")})
+	if declined.Status != StatusDeclined || len(declined.Attempts) != 1 {
+		t.Fatalf("a decline learned by inquiry never fails over: %+v", declined)
+	}
+	if _, err := Decide(approved, RecordInquiry{AttemptID: id, Result: "pending"}); !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("inquiry after capture: %v", err)
+	}
+}
+
+func TestReversal(t *testing.T) {
+	p := newPayment(t, 1000)
+	id := p.Attempt().ID
+	p = mustDecide(t, p, RecordTimeout{AttemptID: id})
+	p = mustDecide(t, p, RecordInquiry{AttemptID: id, Result: "not_found", Reverse: true})
+	if p.Attempt().Status != AttemptStatusReversing || p.Status != StatusProcessing {
+		t.Fatalf("after the last inquiry: %+v", p)
+	}
+	if _, err := Decide(p, RecordApproval{AttemptID: id, Pricing: pricing}); !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("approval while reversing: %v", err)
+	}
+	if _, err := Decide(p, RecordDecline{AttemptID: id, Code: "reversed"}); !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("decline while reversing: %v", err)
+	}
+	p = mustDecide(t, p, RecordReversal{AttemptID: id})
+	if p.Status != StatusDeclined || p.Attempt().Status != AttemptStatusReversed ||
+		p.Decline == nil || p.Decline.Code != CodeBankTimeout || p.Decline.Category != DeclineSoft {
+		t.Fatalf("after reversal: %+v", p)
+	}
+}
+
+func TestNoFailoverAfterAnInquiryOfACrashedAttempt(t *testing.T) {
+	p := newPayment(t, 1000)
+	id := p.Attempt().ID
+	p = mustDecide(t, p, RecordInquiry{AttemptID: id, Result: "not_found"})
+	p = mustDecide(t, p, RecordDecline{AttemptID: id, Code: "do_not_honor", Next: next("bank_b")})
+	if p.Status != StatusDeclined || len(p.Attempts) != 1 {
+		t.Fatalf("a decline after an inquiry must be final: %+v", p)
+	}
+}
+
+func TestCrashedAttemptCanBeInquiredWithoutATimeout(t *testing.T) {
+	p := newPayment(t, 1000)
+	p = mustDecide(t, p, RecordInquiry{AttemptID: p.Attempt().ID, Result: "not_found", Reverse: true})
+	if p.Attempt().Status != AttemptStatusReversing {
+		t.Fatalf("started attempt: %+v", p)
 	}
 }
 
@@ -123,7 +229,7 @@ func TestRefunds(t *testing.T) {
 }
 
 func TestDecideRequiresExistingPayment(t *testing.T) {
-	if _, err := Decide(Payment{}, RecordTimeout{}); !errors.Is(err, ErrInvalidTransition) {
+	if _, err := Decide(Payment{}, RecordTimeout{AttemptID: uuid.New()}); !errors.Is(err, ErrInvalidTransition) {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -147,6 +253,9 @@ func TestEncodeDecodeRoundTrip(t *testing.T) {
 		AttemptStarted{AttemptID: uuid.New(), Bank: "bank_a"},
 		AttemptDeclined{AttemptID: uuid.New(), Decline: Decline{Category: DeclineSoft, Code: "do_not_honor", Bank: "bank_a"}},
 		RefundCompleted{RefundID: uuid.New(), Amount: money.New(5, money.JPY), BankRef: "x"},
+		InquiryInconclusive{AttemptID: uuid.New(), Number: 2, Result: "pending"},
+		ReversalStarted{AttemptID: uuid.New()},
+		AttemptReversed{AttemptID: uuid.New()},
 	}
 	for _, e := range events {
 		typ, payload, err := Encode(e)
@@ -166,11 +275,12 @@ func TestEncodeDecodeRoundTrip(t *testing.T) {
 	}
 }
 
-// Random command sequences: whatever Decide accepts, the refund invariants hold, replaying the
-// events rebuilds the same state, and Decide is deterministic.
+// Random command sequences: whatever Decide accepts, the attempt and refund invariants hold,
+// replaying the events rebuilds the same state, and Decide is deterministic.
 func TestInvariantsProperty(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		total := rapid.Int64Range(1, 100_000).Draw(t, "amount")
+		banks := []string{"bank_a", "bank_b", "bank_c"}
 		p := Payment{}
 		var history []Event
 		apply := func(cmd Command) {
@@ -190,59 +300,149 @@ func TestInvariantsProperty(t *testing.T) {
 		apply(Create{PaymentID: uuid.New(), AttemptID: uuid.New(), MerchantID: "m",
 			Amount: money.New(total, money.USD), CardToken: "tok", Bank: "bank_a"})
 
-		steps := rapid.IntRange(0, 30).Draw(t, "steps")
+		steps := rapid.IntRange(0, 40).Draw(t, "steps")
 		for range steps {
-			switch rapid.IntRange(0, 5).Draw(t, "cmd") {
+			// Mostly the current attempt, sometimes an older one, as a late answer would be.
+			id := p.Attempt().ID
+			if rapid.IntRange(0, 4).Draw(t, "stale") == 0 {
+				id = rapid.SampledFrom(p.Attempts).Draw(t, "older").ID
+			}
+			switch rapid.IntRange(0, 8).Draw(t, "cmd") {
 			case 0:
-				apply(RecordApproval{BankRef: "r", Pricing: pricing})
+				apply(RecordApproval{AttemptID: id, BankRef: "r", Pricing: pricing})
 			case 1:
-				apply(RecordDecline{Code: rapid.SampledFrom([]string{"do_not_honor", "stolen_card"}).Draw(t, "code")})
+				var nxt *NextAttempt
+				if rapid.Bool().Draw(t, "offer next") {
+					nxt = next(rapid.SampledFrom(banks).Draw(t, "bank"))
+				}
+				code := rapid.SampledFrom([]string{"do_not_honor", "insufficient_funds", "stolen_card", "processing_error"}).Draw(t, "code")
+				apply(RecordDecline{AttemptID: id, Code: code, Next: nxt})
 			case 2:
-				apply(RecordTimeout{})
+				apply(RecordTimeout{AttemptID: id})
 			case 3:
+				apply(RecordInquiry{AttemptID: id, Result: "pending", Reverse: rapid.Bool().Draw(t, "reverse")})
+			case 4:
+				apply(RecordReversal{AttemptID: id})
+			case 5:
 				var amt *money.Amount
 				if rapid.Bool().Draw(t, "explicit") {
 					amt = amount(rapid.Int64Range(-5, total+5).Draw(t, "refund"))
 				}
 				apply(StartRefund{RefundID: uuid.New(), Amount: amt})
-			case 4, 5:
+			case 6, 7, 8:
 				if r, ok := p.PendingRefund(); ok {
 					apply(RecordRefundResult{RefundID: r.ID, Completed: rapid.Bool().Draw(t, "completed")})
 				}
 			}
-
-			if p.Refunded.Minor < 0 || p.Refunded.Minor > p.Amount.Minor {
-				t.Fatalf("refunded %d outside [0, %d]", p.Refunded.Minor, p.Amount.Minor)
-			}
-			pending := 0
-			var completed int64
-			for _, r := range p.Refunds {
-				if r.Status == RefundStatusPending {
-					pending++
-				}
-				if r.Status == RefundStatusCompleted {
-					completed += r.Amount.Minor
-				}
-			}
-			if pending > 1 {
-				t.Fatalf("%d pending refunds", pending)
-			}
-			if completed != p.Refunded.Minor {
-				t.Fatalf("completed refunds %d != refunded %d", completed, p.Refunded.Minor)
-			}
-			wantStatus := p.Status
-			switch {
-			case p.Refunded.Minor == p.Amount.Minor:
-				wantStatus = StatusRefunded
-			case p.Refunded.Minor > 0:
-				wantStatus = StatusPartiallyRefunded
-			}
-			if p.Status != wantStatus {
-				t.Fatalf("status %s with refunded %d of %d", p.Status, p.Refunded.Minor, p.Amount.Minor)
-			}
+			checkAttempts(t, p)
+			checkRefunds(t, p)
 			if !reflect.DeepEqual(Rebuild(history), p) {
 				t.Fatal("replaying history does not rebuild the state")
 			}
 		}
 	})
+}
+
+func checkAttempts(t *rapid.T, p Payment) {
+	approved, seen := 0, map[string]bool{}
+	for i, a := range p.Attempts {
+		if seen[a.Bank] {
+			t.Fatalf("bank %s tried twice", a.Bank)
+		}
+		seen[a.Bank] = true
+		if a.Status == AttemptStatusApproved {
+			approved++
+		}
+		if i < len(p.Attempts)-1 && (a.Status != AttemptStatusDeclined || a.Inquiries > 0) {
+			t.Fatalf("attempt %d is %s after %d inquiries but a later one exists", i, a.Status, a.Inquiries)
+		}
+	}
+	if approved > 1 {
+		t.Fatalf("%d approved attempts", approved)
+	}
+	captured := p.Status == StatusCaptured || p.Status == StatusPartiallyRefunded || p.Status == StatusRefunded
+	if captured != (approved == 1) {
+		t.Fatalf("status %s with %d approved attempts", p.Status, approved)
+	}
+	if p.Status == StatusDeclined && p.Decline == nil {
+		t.Fatal("declined without a decline")
+	}
+}
+
+func checkRefunds(t *rapid.T, p Payment) {
+	if p.Refunded.Minor < 0 || p.Refunded.Minor > p.Amount.Minor {
+		t.Fatalf("refunded %d outside [0, %d]", p.Refunded.Minor, p.Amount.Minor)
+	}
+	pending := 0
+	var completed int64
+	for _, r := range p.Refunds {
+		if r.Status == RefundStatusPending {
+			pending++
+		}
+		if r.Status == RefundStatusCompleted {
+			completed += r.Amount.Minor
+		}
+	}
+	if pending > 1 {
+		t.Fatalf("%d pending refunds", pending)
+	}
+	if completed != p.Refunded.Minor {
+		t.Fatalf("completed refunds %d != refunded %d", completed, p.Refunded.Minor)
+	}
+	wantStatus := p.Status
+	switch {
+	case p.Refunded.Minor == p.Amount.Minor:
+		wantStatus = StatusRefunded
+	case p.Refunded.Minor > 0:
+		wantStatus = StatusPartiallyRefunded
+	}
+	if p.Status != wantStatus {
+		t.Fatalf("status %s with refunded %d of %d", p.Status, p.Refunded.Minor, p.Amount.Minor)
+	}
+}
+
+// Streams written before stage 3 (one attempt, no initiator) rebuild with the attempt in
+// Attempts, the payment-level decline set, and a timed-out attempt still open to inquiry.
+func TestStage1StreamsRebuild(t *testing.T) {
+	const (
+		created         = `{"payment_id":"0193a6f2-6b0d-7e11-8a2c-1b2c3d4e5f60","merchant_id":"m_old","amount":{"minor":1099,"currency":"USD"},"card_token":"tok_ok"}`
+		started         = `{"attempt_id":"0193a6f2-7b9a-7c3d-b1e4-5a6b7c8d9e0f","bank":"bank_a"}`
+		approved        = `{"attempt_id":"0193a6f2-7b9a-7c3d-b1e4-5a6b7c8d9e0f","bank_ref":"br_1"}`
+		captured        = `{"amount":{"minor":1099,"currency":"USD"},"fee":{"minor":62,"currency":"USD"}}`
+		declinedAttempt = `{"attempt_id":"0193a6f2-7b9a-7c3d-b1e4-5a6b7c8d9e0f","decline":{"category":"hard","code":"stolen_card","bank":"bank_a"}}`
+		declined        = `{"decline":{"category":"hard","code":"stolen_card","bank":"bank_a"}}`
+		timedOut        = `{"attempt_id":"0193a6f2-7b9a-7c3d-b1e4-5a6b7c8d9e0f"}`
+	)
+	rebuild := func(stream ...[2]string) Payment {
+		t.Helper()
+		var events []Event
+		for _, e := range stream {
+			ev, err := Decode(e[0], []byte(e[1]))
+			if err != nil {
+				t.Fatal(err)
+			}
+			events = append(events, ev)
+		}
+		return Rebuild(events)
+	}
+	head := [][2]string{{"PaymentCreated", created}, {"AttemptStarted", started}}
+
+	p := rebuild(append(head, [2]string{"AttemptApproved", approved}, [2]string{"PaymentCaptured", captured})...)
+	if a, ok := p.ApprovedAttempt(); p.Status != StatusCaptured || p.Initiator != InitiatorCustomer || len(p.Attempts) != 1 ||
+		!ok || a.Bank != "bank_a" || a.BankRef != "br_1" || p.Fee != money.New(62, money.USD) {
+		t.Fatalf("captured stream: %+v", p)
+	}
+
+	p = rebuild(append(head, [2]string{"AttemptDeclined", declinedAttempt}, [2]string{"PaymentDeclined", declined})...)
+	if p.Status != StatusDeclined || p.Decline == nil || p.Decline.Code != "stolen_card" || p.Attempt().Decline == nil {
+		t.Fatalf("declined stream: %+v", p)
+	}
+
+	p = rebuild(append(head, [2]string{"AttemptTimedOut", timedOut})...)
+	if p.Status != StatusProcessing || p.Attempt().Status != AttemptStatusTimedOut {
+		t.Fatalf("timed-out stream: %+v", p)
+	}
+	if _, err := Decide(p, RecordInquiry{AttemptID: p.Attempt().ID, Result: "pending"}); err != nil {
+		t.Fatalf("a stage 1 timeout can be inquired: %v", err)
+	}
 }

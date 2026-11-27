@@ -1,0 +1,40 @@
+# 2026/11/27 22:27:07.536595 [TestInvariantsProperty] [rapid] draw amount: 1
+# 2026/11/27 22:27:07.536602 [TestInvariantsProperty] [rapid] draw steps: 2
+# 2026/11/27 22:27:07.536603 [TestInvariantsProperty] [rapid] draw stale: 1
+# 2026/11/27 22:27:07.536603 [TestInvariantsProperty] [rapid] draw cmd: 3
+# 2026/11/27 22:27:07.536604 [TestInvariantsProperty] [rapid] draw reverse: false
+# 2026/11/27 22:27:07.536607 [TestInvariantsProperty] [rapid] draw stale: 0
+# 2026/11/27 22:27:07.536607 [TestInvariantsProperty] [rapid] draw older: domain.Attempt{ID:uuid.UUID{0xe7, 0xdb, 0xf2, 0xf6, 0x87, 0x42, 0x4f, 0x1a, 0xb8, 0x95, 0x50, 0xc4, 0xb, 0x1e, 0xdd, 0xe}, Bank:"bank_a", Status:"started", BankRef:"", Decline:(*domain.Decline)(nil), Inquiries:1}
+# 2026/11/27 22:27:07.536618 [TestInvariantsProperty] [rapid] draw cmd: 1
+# 2026/11/27 22:27:07.536619 [TestInvariantsProperty] [rapid] draw offer next: true
+# 2026/11/27 22:27:07.536619 [TestInvariantsProperty] [rapid] draw bank: "bank_b"
+# 2026/11/27 22:27:07.536620 [TestInvariantsProperty] [rapid] draw code: "do_not_honor"
+# 2026/11/27 22:27:07.536622 [TestInvariantsProperty] attempt 0 is declined after 1 inquiries but a later one exists
+# 
+v0.4.8#15586724284426689843
+0x0
+0x0
+0x0
+0x0
+0x38e38e38e38e4
+0x2
+0x0
+0x0
+0x1
+0x0
+0x38e38e38e38e4
+0x3
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x1
+0x0
+0x1
+0x0
+0x0

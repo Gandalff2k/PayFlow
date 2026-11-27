@@ -84,7 +84,7 @@ func TestConcurrentAppendOneWins(t *testing.T) {
 	if len(records) != 2 || records[1].Version != 2 || records[0].RecordedAt.IsZero() {
 		t.Fatalf("stream: %+v", records)
 	}
-	if p := domain.Rebuild(eventstore.Events(records)); p.Attempt.Status != domain.AttemptStatusStarted {
+	if p := domain.Rebuild(eventstore.Events(records)); p.Attempt().Status != domain.AttemptStatusStarted {
 		t.Fatalf("rebuilt: %+v", p)
 	}
 }

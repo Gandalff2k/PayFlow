@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/Gandalff2k/PayFlow/internal/banksim"
@@ -22,7 +23,8 @@ func main() {
 			if err != nil {
 				return app.Components{}, err
 			}
-			sim := banksim.New(banksim.Config{Latency: latency, SlowDelay: slow}, env.Registry)
+			banks := strings.Split(config.String("BANK_NAMES", "bank_a,bank_b,bank_c"), ",")
+			sim := banksim.New(banksim.Config{Banks: banks, Latency: latency, SlowDelay: slow}, env.Registry)
 			return app.Components{Routes: sim.Routes}, nil
 		},
 	})

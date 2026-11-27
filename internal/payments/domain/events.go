@@ -44,6 +44,22 @@ type AttemptTimedOut struct {
 	AttemptID uuid.UUID `json:"attempt_id"`
 }
 
+// InquiryInconclusive: the bank could not say what became of the attempt (still pending, no
+// record, or the inquiry itself failed). Number counts the attempt's inquiries from 1.
+type InquiryInconclusive struct {
+	AttemptID uuid.UUID `json:"attempt_id"`
+	Number    int       `json:"number"`
+	Result    string    `json:"result"`
+}
+
+type ReversalStarted struct {
+	AttemptID uuid.UUID `json:"attempt_id"`
+}
+
+type AttemptReversed struct {
+	AttemptID uuid.UUID `json:"attempt_id"`
+}
+
 type PaymentCaptured struct {
 	Amount money.Amount `json:"amount"`
 	Fee    money.Amount `json:"fee"`
@@ -70,16 +86,19 @@ type RefundFailed struct {
 	Code     string    `json:"code"`
 }
 
-func (PaymentCreated) EventType() string  { return "PaymentCreated" }
-func (AttemptStarted) EventType() string  { return "AttemptStarted" }
-func (AttemptApproved) EventType() string { return "AttemptApproved" }
-func (AttemptDeclined) EventType() string { return "AttemptDeclined" }
-func (AttemptTimedOut) EventType() string { return "AttemptTimedOut" }
-func (PaymentCaptured) EventType() string { return "PaymentCaptured" }
-func (PaymentDeclined) EventType() string { return "PaymentDeclined" }
-func (RefundStarted) EventType() string   { return "RefundStarted" }
-func (RefundCompleted) EventType() string { return "RefundCompleted" }
-func (RefundFailed) EventType() string    { return "RefundFailed" }
+func (PaymentCreated) EventType() string      { return "PaymentCreated" }
+func (AttemptStarted) EventType() string      { return "AttemptStarted" }
+func (AttemptApproved) EventType() string     { return "AttemptApproved" }
+func (AttemptDeclined) EventType() string     { return "AttemptDeclined" }
+func (AttemptTimedOut) EventType() string     { return "AttemptTimedOut" }
+func (InquiryInconclusive) EventType() string { return "InquiryInconclusive" }
+func (ReversalStarted) EventType() string     { return "ReversalStarted" }
+func (AttemptReversed) EventType() string     { return "AttemptReversed" }
+func (PaymentCaptured) EventType() string     { return "PaymentCaptured" }
+func (PaymentDeclined) EventType() string     { return "PaymentDeclined" }
+func (RefundStarted) EventType() string       { return "RefundStarted" }
+func (RefundCompleted) EventType() string     { return "RefundCompleted" }
+func (RefundFailed) EventType() string        { return "RefundFailed" }
 
 // SchemaVersion of every payments domain event; bumped per type when a payload changes meaning.
 const SchemaVersion = 1
@@ -105,16 +124,19 @@ func Decode(eventType string, payload []byte) (Event, error) {
 }
 
 var decoders = map[string]func([]byte) (Event, error){
-	PaymentCreated{}.EventType():  decodeAs[PaymentCreated],
-	AttemptStarted{}.EventType():  decodeAs[AttemptStarted],
-	AttemptApproved{}.EventType(): decodeAs[AttemptApproved],
-	AttemptDeclined{}.EventType(): decodeAs[AttemptDeclined],
-	AttemptTimedOut{}.EventType(): decodeAs[AttemptTimedOut],
-	PaymentCaptured{}.EventType(): decodeAs[PaymentCaptured],
-	PaymentDeclined{}.EventType(): decodeAs[PaymentDeclined],
-	RefundStarted{}.EventType():   decodeAs[RefundStarted],
-	RefundCompleted{}.EventType(): decodeAs[RefundCompleted],
-	RefundFailed{}.EventType():    decodeAs[RefundFailed],
+	PaymentCreated{}.EventType():      decodeAs[PaymentCreated],
+	AttemptStarted{}.EventType():      decodeAs[AttemptStarted],
+	AttemptApproved{}.EventType():     decodeAs[AttemptApproved],
+	AttemptDeclined{}.EventType():     decodeAs[AttemptDeclined],
+	AttemptTimedOut{}.EventType():     decodeAs[AttemptTimedOut],
+	InquiryInconclusive{}.EventType(): decodeAs[InquiryInconclusive],
+	ReversalStarted{}.EventType():     decodeAs[ReversalStarted],
+	AttemptReversed{}.EventType():     decodeAs[AttemptReversed],
+	PaymentCaptured{}.EventType():     decodeAs[PaymentCaptured],
+	PaymentDeclined{}.EventType():     decodeAs[PaymentDeclined],
+	RefundStarted{}.EventType():       decodeAs[RefundStarted],
+	RefundCompleted{}.EventType():     decodeAs[RefundCompleted],
+	RefundFailed{}.EventType():        decodeAs[RefundFailed],
 }
 
 func decodeAs[T Event](payload []byte) (Event, error) {

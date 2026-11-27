@@ -33,6 +33,10 @@ const (
 	AttemptStatusApproved AttemptStatus = "approved"
 	AttemptStatusDeclined AttemptStatus = "declined"
 	AttemptStatusTimedOut AttemptStatus = "timed_out"
+	// Reversing: the last inquiry failed and a reversal is being sent; nothing can capture the
+	// attempt any more, because the reversal may already have voided it at the bank.
+	AttemptStatusReversing AttemptStatus = "reversing"
+	AttemptStatusReversed  AttemptStatus = "reversed"
 )
 
 type RefundStatus string
@@ -48,6 +52,12 @@ type DeclineCategory string
 const (
 	DeclineSoft DeclineCategory = "soft"
 	DeclineHard DeclineCategory = "hard"
+)
+
+// Codes set by payments itself rather than by a bank.
+const (
+	CodeBankUnreachable = "bank_unreachable"
+	CodeBankTimeout     = "bank_timeout"
 )
 
 type Decline struct {
@@ -66,11 +76,12 @@ var (
 )
 
 type Attempt struct {
-	ID      uuid.UUID
-	Bank    string
-	Status  AttemptStatus
-	BankRef string
-	Decline *Decline
+	ID        uuid.UUID
+	Bank      string
+	Status    AttemptStatus
+	BankRef   string
+	Decline   *Decline
+	Inquiries int
 }
 
 type Refund struct {
@@ -94,14 +105,42 @@ type Payment struct {
 	SubscriptionID uuid.UUID
 	RenewalID      uuid.UUID
 	Status         Status
-	Attempt        Attempt
-	Fee            money.Amount
-	Refunded       money.Amount
-	Refunds        []Refund
-	Version        int
+	// Attempts in order, one per bank tried; the last one is current.
+	Attempts []Attempt
+	// Decline is set once the payment is declined: the last attempt's decline, or bank_timeout.
+	Decline  *Decline
+	Fee      money.Amount
+	Refunded money.Amount
+	Refunds  []Refund
+	Version  int
 }
 
 func (p Payment) Exists() bool { return p.Version > 0 }
+
+// Attempt is the current attempt; zero before the payment exists.
+func (p Payment) Attempt() Attempt {
+	if len(p.Attempts) == 0 {
+		return Attempt{}
+	}
+	return p.Attempts[len(p.Attempts)-1]
+}
+
+func (p Payment) ApprovedAttempt() (Attempt, bool) {
+	for _, a := range p.Attempts {
+		if a.Status == AttemptStatusApproved {
+			return a, true
+		}
+	}
+	return Attempt{}, false
+}
+
+func (p Payment) TriedBanks() []string {
+	out := make([]string, len(p.Attempts))
+	for i, a := range p.Attempts {
+		out[i] = a.Bank
+	}
+	return out
+}
 
 func (p Payment) PendingRefund() (Refund, bool) {
 	for _, r := range p.Refunds {

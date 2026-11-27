@@ -63,10 +63,19 @@ type PaymentJSON struct {
 	// Renewals only.
 	SubscriptionID *uuid.UUID      `json:"subscription_id,omitempty"`
 	RenewalID      *uuid.UUID      `json:"renewal_id,omitempty"`
+	Attempts       []AttemptJSON   `json:"attempts"`
 	Refunds        []RefundJSON    `json:"refunds"`
 	CreatedAt      time.Time       `json:"created_at"`
 	UpdatedAt      time.Time       `json:"updated_at"`
 	Timeline       []TimelineEntry `json:"timeline,omitempty"`
+}
+
+type AttemptJSON struct {
+	ID        uuid.UUID            `json:"id"`
+	Bank      string               `json:"bank"`
+	Status    domain.AttemptStatus `json:"status"`
+	Decline   *domain.Decline      `json:"decline,omitempty"`
+	Inquiries int                  `json:"inquiries"`
 }
 
 type RefundJSON struct {
@@ -91,9 +100,12 @@ func (s snapshot) paymentJSON() PaymentJSON {
 	p := s.payment
 	out := PaymentJSON{
 		ID: p.ID, MerchantID: p.MerchantID, Status: p.Status, Amount: p.Amount,
-		Refunded: p.Refunded, Decline: p.Attempt.Decline, Description: p.Description,
+		Refunded: p.Refunded, Decline: p.Decline, Description: p.Description,
 		Initiator: string(p.Initiator), SubscriptionID: optionalID(p.SubscriptionID), RenewalID: optionalID(p.RenewalID),
-		Refunds: []RefundJSON{}, CreatedAt: s.createdAt, UpdatedAt: s.updatedAt,
+		Attempts: []AttemptJSON{}, Refunds: []RefundJSON{}, CreatedAt: s.createdAt, UpdatedAt: s.updatedAt,
+	}
+	for _, a := range p.Attempts {
+		out.Attempts = append(out.Attempts, AttemptJSON{ID: a.ID, Bank: a.Bank, Status: a.Status, Decline: a.Decline, Inquiries: a.Inquiries})
 	}
 	if p.Status != domain.StatusProcessing && p.Status != domain.StatusDeclined {
 		fee := p.Fee
@@ -137,7 +149,7 @@ func (s snapshot) timeline() ([]TimelineEntry, error) {
 func project(ctx context.Context, tx pgx.Tx, s snapshot) error {
 	p := s.payment
 	var declineCategory, declineCode *string
-	if d := p.Attempt.Decline; d != nil {
+	if d := p.Decline; d != nil {
 		c := string(d.Category)
 		declineCategory, declineCode = &c, &d.Code
 	}

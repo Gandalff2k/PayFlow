@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"time"
 
@@ -15,9 +16,14 @@ import (
 	"github.com/Gandalff2k/PayFlow/internal/platform/money"
 )
 
-// ErrOutcomeUnknown covers timeouts, network errors and unexpected responses alike: the bank may
-// or may not have acted, so the caller must not treat it as a decline or try a new charge.
-var ErrOutcomeUnknown = errors.New("bank outcome unknown")
+var (
+	// ErrOutcomeUnknown covers timeouts, resets after the request was written and unexpected
+	// responses: the bank may or may not have acted, so the caller must not treat it as a decline
+	// or try a new charge.
+	ErrOutcomeUnknown = errors.New("bank outcome unknown")
+	// ErrNotSent means the connection to the bank could not be opened, so nothing reached it.
+	ErrNotSent = errors.New("request not sent to the bank")
+)
 
 type ChargeResult struct {
 	Approved    bool
@@ -31,26 +37,46 @@ type RefundResult struct {
 	BankRef     string
 }
 
+type InquiryStatus string
+
+const (
+	InquiryApproved InquiryStatus = "approved"
+	InquiryDeclined InquiryStatus = "declined"
+	InquiryPending  InquiryStatus = "pending"
+	InquiryReversed InquiryStatus = "reversed"
+	InquiryNotFound InquiryStatus = "not_found"
+)
+
+type InquiryResult struct {
+	Status      InquiryStatus
+	DeclineCode string
+	BankRef     string
+}
+
 type Client struct {
+	name     string
 	baseURL  string
 	http     *http.Client
 	timeout  time.Duration
 	duration *prometheus.HistogramVec
 }
 
-func NewClient(baseURL string, timeout time.Duration, reg prometheus.Registerer) *Client {
-	c := &Client{
-		baseURL: baseURL,
-		http:    &http.Client{Timeout: timeout},
-		timeout: timeout,
-		duration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
-			Name:    "bank_call_duration_seconds",
-			Help:    "Duration of calls to the bank by operation and result.",
-			Buckets: prometheus.DefBuckets,
-		}, []string{"operation", "result"}),
+// NewClients builds one client per bank, sharing one duration histogram labelled by bank.
+func NewClients(banks []Endpoint, timeout time.Duration, reg prometheus.Registerer) map[string]*Client {
+	duration := prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "bank_call_duration_seconds",
+		Help:    "Duration of calls to banks by bank, operation and result.",
+		Buckets: prometheus.DefBuckets,
+	}, []string{"bank", "operation", "result"})
+	reg.MustRegister(duration)
+	out := make(map[string]*Client, len(banks))
+	for _, b := range banks {
+		out[b.Name] = &Client{
+			name: b.Name, baseURL: b.URL, timeout: timeout, duration: duration,
+			http: &http.Client{Timeout: timeout},
+		}
 	}
-	reg.MustRegister(c.duration)
-	return c
+	return out
 }
 
 func (c *Client) Charge(ctx context.Context, attemptID uuid.UUID, cardToken string, amount money.Amount) (ChargeResult, error) {
@@ -75,6 +101,43 @@ func (c *Client) Charge(ctx context.Context, attemptID uuid.UUID, cardToken stri
 	}
 }
 
+// Inquire asks what became of an attempt. A 404 is an answer (the bank has no record), not an
+// error.
+func (c *Client) Inquire(ctx context.Context, attemptID uuid.UUID) (InquiryResult, error) {
+	var resp struct {
+		Status      string `json:"status"`
+		DeclineCode string `json:"decline_code"`
+		BankRef     string `json:"bank_ref"`
+	}
+	status, err := c.do(ctx, "inquiry", http.MethodGet, "/v1/charges/"+attemptID.String(), nil, &resp, http.StatusNotFound)
+	if err != nil {
+		return InquiryResult{}, err
+	}
+	if status == http.StatusNotFound {
+		return InquiryResult{Status: InquiryNotFound}, nil
+	}
+	switch s := InquiryStatus(resp.Status); s {
+	case InquiryApproved, InquiryDeclined, InquiryPending, InquiryReversed:
+		return InquiryResult{Status: s, DeclineCode: resp.DeclineCode, BankRef: resp.BankRef}, nil
+	default:
+		return InquiryResult{}, fmt.Errorf("%w: inquiry status %q", ErrOutcomeUnknown, resp.Status)
+	}
+}
+
+// Reverse voids the attempt at the bank, including one the bank has not seen yet.
+func (c *Client) Reverse(ctx context.Context, attemptID uuid.UUID) error {
+	var resp struct {
+		Status string `json:"status"`
+	}
+	if err := c.post(ctx, "reversal", "/v1/reversals", map[string]any{"attempt_id": attemptID}, &resp); err != nil {
+		return err
+	}
+	if resp.Status != "reversed" {
+		return fmt.Errorf("%w: reversal status %q", ErrOutcomeUnknown, resp.Status)
+	}
+	return nil
+}
+
 func (c *Client) Refund(ctx context.Context, refundID uuid.UUID, bankRef string, amount money.Amount) (RefundResult, error) {
 	var resp struct {
 		Status      string `json:"status"`
@@ -97,37 +160,57 @@ func (c *Client) Refund(ctx context.Context, refundID uuid.UUID, bankRef string,
 	}
 }
 
-func (c *Client) post(ctx context.Context, operation, path string, body, out any) (err error) {
+func (c *Client) post(ctx context.Context, operation, path string, body, out any) error {
+	_, err := c.do(ctx, operation, http.MethodPost, path, body, out)
+	return err
+}
+
+// do returns the status code; codes other than 200 and those in accepted are ErrOutcomeUnknown.
+func (c *Client) do(ctx context.Context, operation, method, path string, body, out any, accepted ...int) (status int, err error) {
 	start := time.Now()
 	defer func() {
 		result := "ok"
-		if err != nil {
+		switch {
+		case errors.Is(err, ErrNotSent):
+			result = "not_sent"
+		case err != nil:
 			result = "unknown"
 		}
-		c.duration.WithLabelValues(operation, result).Observe(time.Since(start).Seconds())
+		c.duration.WithLabelValues(c.name, operation, result).Observe(time.Since(start).Seconds())
 	}()
 
-	payload, err := json.Marshal(body)
-	if err != nil {
-		return fmt.Errorf("encode %s: %w", operation, err)
+	var payload []byte
+	if body != nil {
+		if payload, err = json.Marshal(body); err != nil {
+			return 0, fmt.Errorf("encode %s: %w", operation, err)
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bytes.NewReader(payload))
 	if err != nil {
-		return fmt.Errorf("build %s request: %w", operation, err)
+		return 0, fmt.Errorf("build %s request: %w", operation, err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("%w: %s: %w", ErrOutcomeUnknown, operation, err)
+		var opErr *net.OpError
+		if errors.As(err, &opErr) && opErr.Op == "dial" {
+			return 0, fmt.Errorf("%w: %s to %s: %w", ErrNotSent, operation, c.name, err)
+		}
+		return 0, fmt.Errorf("%w: %s at %s: %w", ErrOutcomeUnknown, operation, c.name, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	for _, code := range accepted {
+		if resp.StatusCode == code {
+			return code, nil
+		}
+	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("%w: %s returned %d", ErrOutcomeUnknown, operation, resp.StatusCode)
+		return resp.StatusCode, fmt.Errorf("%w: %s at %s returned %d", ErrOutcomeUnknown, operation, c.name, resp.StatusCode)
 	}
 	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
-		return fmt.Errorf("%w: decode %s: %w", ErrOutcomeUnknown, operation, err)
+		return resp.StatusCode, fmt.Errorf("%w: decode %s: %w", ErrOutcomeUnknown, operation, err)
 	}
-	return nil
+	return resp.StatusCode, nil
 }

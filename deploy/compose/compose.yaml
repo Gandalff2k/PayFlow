@@ -14,7 +14,9 @@ x-payments: &payments
     SHUTDOWN_TIMEOUT: 25s
     DATABASE_URL: postgres://payflow:payflow@postgres:5432/payments?sslmode=disable
     KAFKA_BROKERS: kafka:9092
-    BANK_URL: http://bank-sim:8080
+    BANKS: bank_a=http://bank-sim:8080/banks/bank_a,bank_b=http://bank-sim:8080/banks/bank_b,bank_c=http://bank-sim:8080/banks/bank_c
+    BANK_ROUTES: EUR=bank_b,bank_c,bank_a
+    INQUIRY_SCHEDULE: 2s,2s,4s
   depends_on:
     payments-migrate:
       condition: service_completed_successfully
@@ -246,8 +248,11 @@ services:
     image: payflow/bank-sim:dev
     environment:
       HTTP_ADDR: ":8080"
+      BANK_NAMES: bank_a,bank_b,bank_c
       BANK_LATENCY: 150ms
-      BANK_SLOW_DELAY: 10s
+      # Longer than BANK_TIMEOUT plus the first inquiry delay: the first inquiry finds the
+      # charge still pending, the second finds it approved.
+      BANK_SLOW_DELAY: 6s
     ports:
       - "18089:8080"
     restart: unless-stopped

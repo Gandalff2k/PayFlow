@@ -1,10 +1,12 @@
-// Package banksim is a fake acquiring bank. It is idempotent per attempt_id / refund_id like a
-// real acquirer, which is what lets payments safely repeat a call after a crash.
+// Package banksim is a set of fake acquiring banks. Each bank is idempotent per attempt_id /
+// refund_id like a real acquirer, which is what lets payments safely repeat a call after a crash.
 package banksim
 
 import (
+	"cmp"
 	"encoding/json"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 )
 
 type Config struct {
+	Banks     []string
 	Latency   time.Duration
 	SlowDelay time.Duration
 }
@@ -43,9 +46,17 @@ type RefundResponse struct {
 	BankRef     string `json:"bank_ref,omitempty"`
 }
 
+const (
+	ModeNormal = "normal"
+	ModeDown   = "down"
+	ModeSlow   = "slow"
+)
+
 type charge struct {
+	token    string
 	result   ChargeResponse
-	slow     bool
+	readyAt  time.Time
+	reversed bool
 	requests int
 }
 
@@ -54,46 +65,76 @@ type capture struct {
 	refunded int64
 }
 
-type Server struct {
-	cfg      Config
-	requests *prometheus.CounterVec
-
-	mu       sync.Mutex
-	scripts  map[string][]string
+type bank struct {
+	mode     string
 	charges  map[string]*charge
 	refunds  map[string]RefundResponse
 	captures map[string]*capture
 }
 
+type Server struct {
+	cfg      Config
+	now      func() time.Time
+	requests *prometheus.CounterVec
+
+	mu      sync.Mutex
+	scripts map[string][]string
+	banks   map[string]*bank
+}
+
 func New(cfg Config, reg prometheus.Registerer) *Server {
+	if len(cfg.Banks) == 0 {
+		cfg.Banks = []string{"bank_a"}
+	}
 	s := &Server{
 		cfg: cfg,
+		now: time.Now,
 		requests: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "bank_sim_requests_total",
-			Help: "Requests to the simulated bank by operation and result status.",
-		}, []string{"operation", "status"}),
-		scripts:  map[string][]string{},
-		charges:  map[string]*charge{},
-		refunds:  map[string]RefundResponse{},
-		captures: map[string]*capture{},
+			Help: "Requests to the simulated banks by bank, operation and result status.",
+		}, []string{"bank", "operation", "status"}),
+		scripts: map[string][]string{},
+		banks:   map[string]*bank{},
+	}
+	for _, name := range cfg.Banks {
+		s.banks[name] = &bank{mode: ModeNormal, charges: map[string]*charge{}, refunds: map[string]RefundResponse{}, captures: map[string]*capture{}}
 	}
 	reg.MustRegister(s.requests)
 	return s
 }
 
 func (s *Server) Routes(mux *http.ServeMux) {
-	mux.HandleFunc("POST /v1/charges", s.charge)
-	mux.HandleFunc("GET /v1/charges/{attempt_id}", s.getCharge)
-	mux.HandleFunc("POST /v1/refunds", s.refund)
+	mux.HandleFunc("POST /banks/{bank}/v1/charges", s.charge)
+	mux.HandleFunc("GET /banks/{bank}/v1/charges/{attempt_id}", s.getCharge)
+	mux.HandleFunc("POST /banks/{bank}/v1/reversals", s.reverse)
+	mux.HandleFunc("POST /banks/{bank}/v1/refunds", s.refund)
 	mux.HandleFunc("PUT /v1/test/cards/{token}/script", s.setScript)
+	mux.HandleFunc("GET /v1/test/cards/{token}/charges", s.cardCharges)
+	mux.HandleFunc("GET /v1/test/banks", s.listBanks)
+	mux.HandleFunc("PUT /v1/test/banks/{bank}/mode", s.setMode)
 }
 
 var tokenOutcomes = map[string]string{
-	"tok_ok":                 "",
-	"tok_slow":               "",
+	"tok_ok":                 "approved",
+	"tok_slow":               "slow",
 	"tok_insufficient_funds": "insufficient_funds",
 	"tok_do_not_honor":       "do_not_honor",
 	"tok_stolen":             "stolen_card",
+}
+
+var scriptOutcomes = map[string]bool{
+	"approved": true, "insufficient_funds": true, "do_not_honor": true, "stolen_card": true,
+	"processing_error": true, "slow": true, "lost": true,
+}
+
+// bankFor runs under s.mu.
+func (s *Server) bankFor(w http.ResponseWriter, r *http.Request) (string, *bank, bool) {
+	name := r.PathValue("bank")
+	b, ok := s.banks[name]
+	if !ok {
+		http.Error(w, "unknown bank "+name, http.StatusNotFound)
+	}
+	return name, b, ok
 }
 
 func (s *Server) charge(w http.ResponseWriter, r *http.Request) {
@@ -104,36 +145,195 @@ func (s *Server) charge(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
-	c, seen := s.charges[req.AttemptID]
-	if !seen {
-		c = s.newCharge(req.CardToken)
-		if c.result.Status == "approved" {
-			c.result.BankRef = "br_" + uuid.NewString()
-			s.captures[c.result.BankRef] = &capture{amount: req.Amount}
-		}
-		s.charges[req.AttemptID] = c
-	}
-	c.requests++
-	result, slow := c.result, c.slow
-	s.mu.Unlock()
-
-	delay := s.cfg.Latency
-	if slow {
-		delay = s.cfg.SlowDelay
-	}
-	if !sleep(r, delay) {
+	name, b, ok := s.bankFor(w, r)
+	if !ok {
+		s.mu.Unlock()
 		return
 	}
-	s.requests.WithLabelValues("charge", result.Status).Inc()
+	c, seen := b.charges[req.AttemptID]
+	lost := false
+	if !seen {
+		c, lost = s.newCharge(b, req)
+		if !lost {
+			b.charges[req.AttemptID] = c
+		}
+	}
+	var result ChargeResponse
+	readyAt := s.now().Add(s.cfg.Latency)
+	if !lost {
+		c.requests++
+		result = c.result
+		if c.reversed {
+			result = ChargeResponse{Status: "declined", DeclineCode: "reversed"}
+		}
+		readyAt = later(readyAt, c.readyAt)
+	}
+	s.mu.Unlock()
+
+	if lost {
+		// The bank never got it: hang until the caller gives up.
+		<-r.Context().Done()
+		return
+	}
+	if !sleep(r, readyAt.Sub(s.now())) {
+		return
+	}
+	s.mu.Lock()
+	if c.reversed {
+		// Reversed while the charge was in flight.
+		result = ChargeResponse{Status: "declined", DeclineCode: "reversed"}
+	}
+	s.mu.Unlock()
+	s.requests.WithLabelValues(name, "charge", result.Status).Inc()
 	writeJSON(w, result)
 }
 
-var scriptOutcomes = map[string]bool{
-	"approved": true, "insufficient_funds": true, "do_not_honor": true, "stolen_card": true, "slow": true,
+// newCharge runs under s.mu. lost means the request never reached the bank.
+func (s *Server) newCharge(b *bank, req ChargeRequest) (*charge, bool) {
+	c := &charge{token: req.CardToken, readyAt: s.now()}
+	if b.mode == ModeDown {
+		// The bank fails before reaching the issuer, so the card's script is not used.
+		c.result = ChargeResponse{Status: "declined", DeclineCode: "processing_error"}
+		return c, false
+	}
+	outcome := s.nextOutcome(req.CardToken)
+	if outcome == "lost" {
+		return nil, true
+	}
+	if outcome == "slow" || b.mode == ModeSlow {
+		c.readyAt = s.now().Add(s.cfg.SlowDelay)
+	}
+	switch outcome {
+	case "approved", "slow":
+		c.result = ChargeResponse{Status: "approved", BankRef: "br_" + uuid.NewString()}
+		b.captures[c.result.BankRef] = &capture{amount: req.Amount}
+	default:
+		c.result = ChargeResponse{Status: "declined", DeclineCode: outcome}
+	}
+	return c, false
 }
 
-// setScript makes the token answer the listed outcomes in order, one per new charge; the last one
-// repeats. A repeated attempt_id is served from the stored result and does not use a step.
+// nextOutcome runs under s.mu. A scripted token answers its steps in order across all banks, one
+// per new charge; the last step repeats.
+func (s *Server) nextOutcome(token string) string {
+	script, scripted := s.scripts[token]
+	if !scripted {
+		if o, known := tokenOutcomes[token]; known {
+			return o
+		}
+		return "do_not_honor"
+	}
+	if len(script) > 1 {
+		s.scripts[token] = script[1:]
+	}
+	return script[0]
+}
+
+func (s *Server) getCharge(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	_, b, ok := s.bankFor(w, r)
+	if !ok {
+		s.mu.Unlock()
+		return
+	}
+	c, found := b.charges[r.PathValue("attempt_id")]
+	var body map[string]any
+	if found {
+		status := c.result.Status
+		switch {
+		case c.reversed:
+			status = "reversed"
+		case s.now().Before(c.readyAt):
+			status = "pending"
+		}
+		body = map[string]any{"status": status, "requests": c.requests}
+		if status == c.result.Status {
+			body["bank_ref"], body["decline_code"] = c.result.BankRef, c.result.DeclineCode
+		}
+	}
+	s.mu.Unlock()
+	if !found {
+		http.NotFound(w, r)
+		return
+	}
+	writeJSON(w, body)
+}
+
+// reverse voids the attempt whatever state it is in. For an attempt the bank never saw it leaves
+// a tombstone, so the original request arriving later charges nothing.
+func (s *Server) reverse(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		AttemptID string `json:"attempt_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.AttemptID == "" {
+		http.Error(w, "attempt_id is required", http.StatusBadRequest)
+		return
+	}
+	s.mu.Lock()
+	name, b, ok := s.bankFor(w, r)
+	if !ok {
+		s.mu.Unlock()
+		return
+	}
+	c, seen := b.charges[req.AttemptID]
+	if !seen {
+		c = &charge{result: ChargeResponse{Status: "declined", DeclineCode: "reversed"}}
+		b.charges[req.AttemptID] = c
+	}
+	if !c.reversed {
+		c.reversed = true
+		delete(b.captures, c.result.BankRef)
+	}
+	s.mu.Unlock()
+
+	if !sleep(r, s.cfg.Latency) {
+		return
+	}
+	s.requests.WithLabelValues(name, "reversal", "reversed").Inc()
+	writeJSON(w, map[string]string{"status": "reversed"})
+}
+
+func (s *Server) refund(w http.ResponseWriter, r *http.Request) {
+	var req RefundRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.RefundID == "" {
+		http.Error(w, "refund_id is required", http.StatusBadRequest)
+		return
+	}
+
+	s.mu.Lock()
+	name, b, ok := s.bankFor(w, r)
+	if !ok {
+		s.mu.Unlock()
+		return
+	}
+	result, seen := b.refunds[req.RefundID]
+	if !seen {
+		result = decideRefund(b, req)
+		b.refunds[req.RefundID] = result
+	}
+	s.mu.Unlock()
+
+	if !sleep(r, s.cfg.Latency) {
+		return
+	}
+	s.requests.WithLabelValues(name, "refund", result.Status).Inc()
+	writeJSON(w, result)
+}
+
+// decideRefund runs under s.mu.
+func decideRefund(b *bank, req RefundRequest) RefundResponse {
+	c, ok := b.captures[req.BankRef]
+	if !ok || !req.Amount.IsPositive() || req.Amount.Currency != c.amount.Currency ||
+		req.Amount.Minor > c.amount.Minor-c.refunded {
+		return RefundResponse{Status: "failed", FailureCode: "invalid_refund"}
+	}
+	c.refunded += req.Amount.Minor
+	return RefundResponse{Status: "completed", BankRef: "rf_" + uuid.NewString()}
+}
+
+// setScript makes the token answer the listed outcomes in order, one per new charge on any bank;
+// the last one repeats. A repeated attempt_id is served from the stored result and does not use a
+// step.
 func (s *Server) setScript(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Outcomes []string `json:"outcomes"`
@@ -154,87 +354,77 @@ func (s *Server) setScript(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// newCharge runs under s.mu.
-func (s *Server) newCharge(token string) *charge {
-	script, scripted := s.scripts[token]
-	if !scripted {
-		return &charge{result: decideCharge(token), slow: token == "tok_slow"}
-	}
-	outcome := script[0]
-	if len(script) > 1 {
-		s.scripts[token] = script[1:]
-	}
-	switch outcome {
-	case "approved":
-		return &charge{result: ChargeResponse{Status: "approved"}}
-	case "slow":
-		return &charge{result: ChargeResponse{Status: "approved"}, slow: true}
-	default:
-		return &charge{result: ChargeResponse{Status: "declined", DeclineCode: outcome}}
-	}
+type CardCharge struct {
+	Bank      string `json:"bank"`
+	AttemptID string `json:"attempt_id"`
+	Status    string `json:"status"`
+	Reversed  bool   `json:"reversed"`
+	Requests  int    `json:"requests"`
 }
 
-func decideCharge(token string) ChargeResponse {
-	code, known := tokenOutcomes[token]
-	switch {
-	case !known:
-		return ChargeResponse{Status: "declined", DeclineCode: "do_not_honor"}
-	case code != "":
-		return ChargeResponse{Status: "declined", DeclineCode: code}
-	default:
-		return ChargeResponse{Status: "approved"}
-	}
-}
-
-func (s *Server) getCharge(w http.ResponseWriter, r *http.Request) {
+// cardCharges lists every charge the banks hold for a token, so a test can count real charges.
+func (s *Server) cardCharges(w http.ResponseWriter, r *http.Request) {
+	token := r.PathValue("token")
 	s.mu.Lock()
-	c, ok := s.charges[r.PathValue("attempt_id")]
-	var body map[string]any
+	out := []CardCharge{}
+	for name, b := range s.banks {
+		for id, c := range b.charges {
+			if c.token == token {
+				out = append(out, CardCharge{Bank: name, AttemptID: id, Status: c.result.Status, Reversed: c.reversed, Requests: c.requests})
+			}
+		}
+	}
+	s.mu.Unlock()
+	slices.SortFunc(out, func(a, b CardCharge) int {
+		if a.Bank != b.Bank {
+			return cmp.Compare(a.Bank, b.Bank)
+		}
+		return cmp.Compare(a.AttemptID, b.AttemptID)
+	})
+	writeJSON(w, out)
+}
+
+func (s *Server) listBanks(w http.ResponseWriter, _ *http.Request) {
+	s.mu.Lock()
+	out := make([]map[string]string, 0, len(s.cfg.Banks))
+	for _, name := range s.cfg.Banks {
+		out = append(out, map[string]string{"bank": name, "mode": s.banks[name].mode})
+	}
+	s.mu.Unlock()
+	writeJSON(w, out)
+}
+
+func (s *Server) setMode(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Mode string `json:"mode"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil ||
+		(body.Mode != ModeNormal && body.Mode != ModeDown && body.Mode != ModeSlow) {
+		http.Error(w, "mode must be normal, down or slow", http.StatusBadRequest)
+		return
+	}
+	s.mu.Lock()
+	_, b, ok := s.bankFor(w, r)
 	if ok {
-		body = map[string]any{"status": c.result.Status, "bank_ref": c.result.BankRef, "requests": c.requests}
+		b.mode = body.Mode
 	}
 	s.mu.Unlock()
-	if !ok {
-		http.NotFound(w, r)
-		return
+	if ok {
+		w.WriteHeader(http.StatusNoContent)
 	}
-	writeJSON(w, body)
 }
 
-func (s *Server) refund(w http.ResponseWriter, r *http.Request) {
-	var req RefundRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.RefundID == "" {
-		http.Error(w, "refund_id is required", http.StatusBadRequest)
-		return
+func later(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
 	}
-
-	s.mu.Lock()
-	result, seen := s.refunds[req.RefundID]
-	if !seen {
-		result = s.decideRefund(req)
-		s.refunds[req.RefundID] = result
-	}
-	s.mu.Unlock()
-
-	if !sleep(r, s.cfg.Latency) {
-		return
-	}
-	s.requests.WithLabelValues("refund", result.Status).Inc()
-	writeJSON(w, result)
-}
-
-// decideRefund runs under s.mu.
-func (s *Server) decideRefund(req RefundRequest) RefundResponse {
-	c, ok := s.captures[req.BankRef]
-	if !ok || !req.Amount.IsPositive() || req.Amount.Currency != c.amount.Currency ||
-		req.Amount.Minor > c.amount.Minor-c.refunded {
-		return RefundResponse{Status: "failed", FailureCode: "invalid_refund"}
-	}
-	c.refunded += req.Amount.Minor
-	return RefundResponse{Status: "completed", BankRef: "rf_" + uuid.NewString()}
+	return a
 }
 
 func sleep(r *http.Request, d time.Duration) bool {
+	if d <= 0 {
+		return true
+	}
 	t := time.NewTimer(d)
 	defer t.Stop()
 	select {

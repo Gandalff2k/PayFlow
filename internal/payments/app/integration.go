@@ -18,17 +18,18 @@ func integrationMessages(p domain.Payment, appended []eventstore.Record) ([]outb
 			typ  string
 			data any
 		)
+		approved, _ := p.ApprovedAttempt()
 		switch e := r.Event.(type) {
 		case domain.PaymentCaptured:
 			typ, data = contracts.TypePaymentCaptured, contracts.PaymentCaptured{
 				PaymentID: p.ID, MerchantID: p.MerchantID, Amount: e.Amount, Fee: e.Fee,
-				Initiator: string(p.Initiator), Bank: p.Attempt.Bank, Attempts: 1,
+				Initiator: string(p.Initiator), Bank: approved.Bank, Attempts: len(p.Attempts),
 				SubscriptionID: optionalID(p.SubscriptionID), RenewalID: optionalID(p.RenewalID),
 			}
 		case domain.PaymentDeclined:
 			typ, data = contracts.TypePaymentDeclined, contracts.PaymentDeclined{
 				PaymentID: p.ID, MerchantID: p.MerchantID, Amount: p.Amount,
-				Initiator: string(p.Initiator), Attempts: 1,
+				Initiator: string(p.Initiator), Attempts: len(p.Attempts),
 				SubscriptionID: optionalID(p.SubscriptionID), RenewalID: optionalID(p.RenewalID),
 				Decline: contracts.Decline{Category: string(e.Decline.Category), Code: e.Decline.Code, Bank: e.Decline.Bank},
 			}
@@ -36,7 +37,7 @@ func integrationMessages(p domain.Payment, appended []eventstore.Record) ([]outb
 			refund, _ := p.Refund(e.RefundID)
 			typ, data = contracts.TypePaymentRefunded, contracts.PaymentRefunded{
 				PaymentID: p.ID, RefundID: e.RefundID, MerchantID: p.MerchantID, Amount: e.Amount,
-				RefundedTotal: p.Refunded, Bank: p.Attempt.Bank, Reason: refund.Reason,
+				RefundedTotal: p.Refunded, Bank: approved.Bank, Reason: refund.Reason,
 			}
 		default:
 			continue

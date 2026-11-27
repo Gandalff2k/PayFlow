@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -47,9 +48,15 @@ func TestRedeliveredRenewalChargesOnce(t *testing.T) {
 	banksim.New(banksim.Config{}, prometheus.NewRegistry()).Routes(mux)
 	bankSrv := httptest.NewServer(mux)
 	t.Cleanup(bankSrv.Close)
-	svc := app.NewService(pool, bank.NewClient(bankSrv.URL, time.Second, prometheus.NewRegistry()), app.Config{
-		BankName: "bank_a", Pricing: domain.Pricing{BPS: 290, FixedMinor: 30}, IdempotencyLease: 5 * time.Second,
-	})
+	endpoints := []bank.Endpoint{{Name: "bank_a", URL: bankSrv.URL + "/banks/bank_a"}}
+	routes, err := bank.ParseRoutes("", endpoints)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := app.NewService(pool, map[string]app.Bank{"bank_a": bank.NewClients(endpoints, time.Second, prometheus.NewRegistry())["bank_a"]}, app.Config{
+		Routes: routes, Pricing: domain.Pricing{BPS: 290, FixedMinor: 30}, IdempotencyLease: 5 * time.Second,
+		PaymentBudget: 3 * time.Second, InquirySchedule: []time.Duration{time.Second},
+	}, prometheus.NewRegistry())
 	h := renewals.Handler{Payments: svc}
 
 	due := contracts.RenewalDue{
@@ -102,7 +109,7 @@ func TestRedeliveredRenewalChargesOnce(t *testing.T) {
 	if err = json.Unmarshal(got.Timeline[1].Data, &started); err != nil {
 		t.Fatal(err)
 	}
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, bankSrv.URL+"/v1/charges/"+started.AttemptID.String(), nil)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, bankSrv.URL+"/banks/bank_a/v1/charges/"+started.AttemptID.String(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,5 +128,70 @@ func TestRedeliveredRenewalChargesOnce(t *testing.T) {
 	other, err := h.Handle(t.Context(), &kgo.Record{Value: []byte(`{"type":"subscription.renewed","schema_version":1}`)})
 	if err != nil || other != kafka.Ignored {
 		t.Fatalf("other type: %s %v", other, err)
+	}
+}
+
+// A renewal whose bank answers after the timeout: payments answers 202 (the consumer is done
+// with the record), then inquiry captures the payment and payment.captured carries the renewal
+// id billing waits for.
+func TestRenewalOnASlowCardIsCapturedByInquiry(t *testing.T) {
+	_, pool := pg.NewDatabase(t, migrations.Payments())
+	mux := http.NewServeMux()
+	banksim.New(banksim.Config{SlowDelay: 700 * time.Millisecond}, prometheus.NewRegistry()).Routes(mux)
+	bankSrv := httptest.NewServer(mux)
+	t.Cleanup(bankSrv.Close)
+	endpoints := []bank.Endpoint{{Name: "bank_a", URL: bankSrv.URL + "/banks/bank_a"}}
+	routes, err := bank.ParseRoutes("", endpoints)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := app.NewService(pool, map[string]app.Bank{"bank_a": bank.NewClients(endpoints, 300*time.Millisecond, prometheus.NewRegistry())["bank_a"]}, app.Config{
+		Routes: routes, Pricing: domain.Pricing{BPS: 290, FixedMinor: 30}, IdempotencyLease: 5 * time.Second,
+		PaymentBudget: 2 * time.Second, InquirySchedule: []time.Duration{100 * time.Millisecond, 500 * time.Millisecond, 500 * time.Millisecond},
+	}, prometheus.NewRegistry())
+	ctx, cancel := context.WithCancel(context.Background())
+	recovery := svc.NewRecovery(app.RecoveryConfig{PollInterval: 20 * time.Millisecond, BatchSize: 10, Lease: 5 * time.Second},
+		slog.New(slog.DiscardHandler), prometheus.NewRegistry())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = recovery.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	due := contracts.RenewalDue{
+		SubscriptionID: uuid.New(), RenewalID: uuid.New(), MerchantID: "m_sub", CustomerRef: "cus_1",
+		CardToken: "tok_slow", Amount: money.New(999, money.USD), Period: 1, Attempt: 1,
+	}
+	data, _ := json.Marshal(due)
+	value, _ := json.Marshal(contracts.Envelope{EventID: uuid.New(), Type: contracts.TypeRenewalDue, SchemaVersion: 1, Data: data})
+	out, err := renewals.Handler{Payments: svc}.Handle(t.Context(), &kgo.Record{Value: value})
+	if err != nil || out != kafka.Applied {
+		t.Fatalf("a timed-out renewal is done for the consumer: %s %v", out, err)
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var payload []byte
+		err := pool.QueryRow(t.Context(), `SELECT payload FROM outbox WHERE headers->>'type' = $1`, contracts.TypePaymentCaptured).Scan(&payload)
+		if err == nil {
+			var env contracts.Envelope
+			var captured contracts.PaymentCaptured
+			if err = json.Unmarshal(payload, &env); err == nil {
+				err = json.Unmarshal(env.Data, &captured)
+			}
+			if err != nil || captured.RenewalID == nil || *captured.RenewalID != due.RenewalID ||
+				captured.Initiator != contracts.InitiatorMerchant || captured.Attempts != 1 {
+				t.Fatalf("payment.captured: %+v %v", captured, err)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no payment.captured after the inquiries: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

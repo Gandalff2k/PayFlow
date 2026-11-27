@@ -3,10 +3,13 @@
 package app_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,16 +18,14 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/Gandalff2k/PayFlow/internal/banksim"
+	"github.com/Gandalff2k/PayFlow/internal/contracts"
 	"github.com/Gandalff2k/PayFlow/internal/payments/app"
 	"github.com/Gandalff2k/PayFlow/internal/payments/bank"
 	"github.com/Gandalff2k/PayFlow/internal/payments/domain"
-	"github.com/Gandalff2k/PayFlow/internal/payments/eventstore"
-	"github.com/Gandalff2k/PayFlow/internal/platform/db"
 	"github.com/Gandalff2k/PayFlow/internal/platform/money"
 	"github.com/Gandalff2k/PayFlow/internal/platform/testinfra"
 	"github.com/Gandalff2k/PayFlow/migrations"
@@ -46,23 +47,176 @@ func TestMain(m *testing.M) {
 type env struct {
 	pool    *pgxpool.Pool
 	bankURL string
-	bank    *bank.Client
+	banks   map[string]app.Bank
+	clients map[string]*bank.Client
+	routes  bank.Routes
 }
+
+const (
+	bankTimeout = 500 * time.Millisecond
+	slowDelay   = time.Second
+)
+
+var bankNames = []string{"bank_a", "bank_b", "bank_c"}
 
 func setup(t *testing.T, latency time.Duration) env {
 	t.Helper()
 	_, pool := pg.NewDatabase(t, migrations.Payments())
 	mux := http.NewServeMux()
-	banksim.New(banksim.Config{Latency: latency, SlowDelay: 2 * time.Second}, prometheus.NewRegistry()).Routes(mux)
+	banksim.New(banksim.Config{Banks: bankNames, Latency: latency, SlowDelay: slowDelay}, prometheus.NewRegistry()).Routes(mux)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
-	return env{pool: pool, bankURL: srv.URL, bank: bank.NewClient(srv.URL, 500*time.Millisecond, prometheus.NewRegistry())}
+	var endpoints []bank.Endpoint
+	for _, name := range bankNames {
+		endpoints = append(endpoints, bank.Endpoint{Name: name, URL: srv.URL + "/banks/" + name})
+	}
+	routes, err := bank.ParseRoutes("", endpoints)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := env{pool: pool, bankURL: srv.URL, banks: map[string]app.Bank{}, routes: routes,
+		clients: bank.NewClients(endpoints, bankTimeout, prometheus.NewRegistry())}
+	for name, c := range e.clients {
+		e.banks[name] = c
+	}
+	return e
 }
 
-func (e env) service(b app.Bank, lease time.Duration) *app.Service {
-	return app.NewService(e.pool, b, app.Config{
-		BankName: "bank_a", Pricing: domain.Pricing{BPS: 290, FixedMinor: 30}, IdempotencyLease: lease,
+var inquiries = []time.Duration{100 * time.Millisecond, 300 * time.Millisecond, 300 * time.Millisecond}
+
+func (e env) service(banks map[string]app.Bank, lease time.Duration) *app.Service {
+	return e.serviceWithBudget(banks, lease, 2*time.Second)
+}
+
+func (e env) serviceWithBudget(banks map[string]app.Bank, lease, budget time.Duration) *app.Service {
+	return app.NewService(e.pool, banks, app.Config{
+		Routes: e.routes, Pricing: domain.Pricing{BPS: 290, FixedMinor: 30}, IdempotencyLease: lease,
+		PaymentBudget: budget, InquirySchedule: inquiries,
+	}, prometheus.NewRegistry())
+}
+
+// withBank is e.banks with one bank replaced.
+func (e env) withBank(name string, b app.Bank) map[string]app.Bank {
+	out := maps.Clone(e.banks)
+	out[name] = b
+	return out
+}
+
+func startRecovery(t *testing.T, svc *app.Service, lease time.Duration) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	r := svc.NewRecovery(app.RecoveryConfig{PollInterval: 20 * time.Millisecond, BatchSize: 10, Lease: lease},
+		slog.New(slog.DiscardHandler), prometheus.NewRegistry())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = r.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
 	})
+}
+
+func (e env) script(t *testing.T, token string, outcomes ...string) {
+	t.Helper()
+	e.testCall(t, http.MethodPut, "/v1/test/cards/"+token+"/script", map[string]any{"outcomes": outcomes}, nil)
+}
+
+func (e env) setMode(t *testing.T, bankName, mode string) {
+	t.Helper()
+	e.testCall(t, http.MethodPut, "/v1/test/banks/"+bankName+"/mode", map[string]string{"mode": mode}, nil)
+}
+
+func (e env) cardCharges(t *testing.T, token string) []banksim.CardCharge {
+	t.Helper()
+	var out []banksim.CardCharge
+	e.testCall(t, http.MethodGet, "/v1/test/cards/"+token+"/charges", nil, &out)
+	return out
+}
+
+func (e env) testCall(t *testing.T, method, path string, body, out any) {
+	t.Helper()
+	b, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), method, e.bankURL+path, bytes.NewReader(b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode >= 300 {
+		t.Fatalf("%s %s: %d", method, path, resp.StatusCode)
+	}
+	if out != nil {
+		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func waitForPayment(t *testing.T, svc *app.Service, id uuid.UUID, want domain.Status) app.PaymentJSON {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		got, _, err := svc.Get(t.Context(), "m_test", id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status == want {
+			return got
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("payment %s is %s, want %s: %+v", id, got.Status, want, got.Attempts)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func outboxData[T any](t *testing.T, pool *pgxpool.Pool, paymentID uuid.UUID, typ string) []T {
+	t.Helper()
+	rows, err := pool.Query(t.Context(), `SELECT payload FROM outbox WHERE key = $1 ORDER BY id`, paymentID.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []T
+	for rows.Next() {
+		var payload []byte
+		if err := rows.Scan(&payload); err != nil {
+			t.Fatal(err)
+		}
+		var env contracts.Envelope
+		if err := json.Unmarshal(payload, &env); err != nil {
+			t.Fatal(err)
+		}
+		if env.Type != typ {
+			continue
+		}
+		var v T
+		if err := json.Unmarshal(env.Data, &v); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, v)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func countChecks(t *testing.T, pool *pgxpool.Pool) int {
+	t.Helper()
+	var n int
+	if err := pool.QueryRow(t.Context(), `SELECT count(*) FROM bank_checks`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
 }
 
 func usd(minor int64) money.Amount { return money.New(minor, money.USD) }
@@ -98,7 +252,7 @@ func countOutbox(t *testing.T, pool *pgxpool.Pool, paymentID uuid.UUID) int {
 
 func TestChargeOutcomesAndReplay(t *testing.T) {
 	e := setup(t, 0)
-	svc := e.service(e.bank, 5*time.Second)
+	svc := e.service(e.banks, 5*time.Second)
 	ctx := t.Context()
 
 	resp, err := svc.Charge(ctx, charge("k1", 1099, "tok_ok"))
@@ -168,7 +322,7 @@ func TestChargeOutcomesAndReplay(t *testing.T) {
 
 func TestSameKeyConcurrently(t *testing.T) {
 	e := setup(t, 300*time.Millisecond)
-	svc := e.service(e.bank, 5*time.Second)
+	svc := e.service(e.banks, 5*time.Second)
 
 	const n = 8
 	var wg sync.WaitGroup
@@ -209,19 +363,15 @@ func TestSameKeyConcurrently(t *testing.T) {
 
 // crashingBank calls the real bank, then loses the answer, like a process killed right after the
 // bank responded.
-type crashingBank struct{ real *bank.Client }
+type crashingBank struct{ *bank.Client }
 
 var errCrash = errors.New("process died")
 
 func (c crashingBank) Charge(ctx context.Context, attemptID uuid.UUID, token string, amount money.Amount) (bank.ChargeResult, error) {
-	if _, err := c.real.Charge(ctx, attemptID, token, amount); err != nil {
+	if _, err := c.Client.Charge(ctx, attemptID, token, amount); err != nil {
 		return bank.ChargeResult{}, err
 	}
 	return bank.ChargeResult{}, errCrash
-}
-
-func (c crashingBank) Refund(ctx context.Context, id uuid.UUID, ref string, amount money.Amount) (bank.RefundResult, error) {
-	return c.real.Refund(ctx, id, ref, amount)
 }
 
 func TestResumeAfterCrashChargesOnce(t *testing.T) {
@@ -229,11 +379,11 @@ func TestResumeAfterCrashChargesOnce(t *testing.T) {
 	lease := 300 * time.Millisecond
 	req := charge("crash", 1000, "tok_ok")
 
-	if _, err := e.service(crashingBank{e.bank}, lease).Charge(t.Context(), req); !errors.Is(err, errCrash) {
+	if _, err := e.service(e.withBank("bank_a", crashingBank{e.clients["bank_a"]}), lease).Charge(t.Context(), req); !errors.Is(err, errCrash) {
 		t.Fatalf("want the crash, got %v", err)
 	}
 
-	healthy := e.service(e.bank, lease)
+	healthy := e.service(e.banks, lease)
 	early, err := healthy.Charge(t.Context(), req)
 	if err != nil {
 		t.Fatal(err)
@@ -262,7 +412,7 @@ func TestResumeAfterCrashChargesOnce(t *testing.T) {
 	if err = json.Unmarshal(got.Timeline[1].Data, &started); err != nil {
 		t.Fatal(err)
 	}
-	httpReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, e.bankURL+"/v1/charges/"+started.AttemptID.String(), nil)
+	httpReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, e.bankURL+"/banks/bank_a/v1/charges/"+started.AttemptID.String(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -285,7 +435,7 @@ func TestResumeAfterCrashChargesOnce(t *testing.T) {
 
 func TestRefunds(t *testing.T) {
 	e := setup(t, 0)
-	svc := e.service(e.bank, 5*time.Second)
+	svc := e.service(e.banks, 5*time.Second)
 	ctx := t.Context()
 	paid, err := svc.Charge(ctx, charge("pay", 1000, "tok_ok"))
 	if err != nil {
@@ -343,7 +493,7 @@ func TestRefunds(t *testing.T) {
 
 func TestConcurrentRefundsOneWins(t *testing.T) {
 	e := setup(t, 300*time.Millisecond)
-	svc := e.service(e.bank, 5*time.Second)
+	svc := e.service(e.banks, 5*time.Second)
 	paid, err := svc.Charge(t.Context(), charge("pay", 1000, "tok_ok"))
 	if err != nil {
 		t.Fatal(err)
@@ -383,10 +533,10 @@ func TestConcurrentRefundsOneWins(t *testing.T) {
 }
 
 // A refund refused because the payment is still processing is not stored under its key: once the
-// outcome is known (stage 3's inquiry), the merchant's retry with the same key goes through.
+// inquiry learns the outcome, the merchant's retry with the same key goes through.
 func TestRefundOfProcessingPaymentIsRetryableWithSameKey(t *testing.T) {
 	e := setup(t, 0)
-	svc := e.service(e.bank, 5*time.Second)
+	svc := e.service(e.banks, 5*time.Second)
 	ctx := t.Context()
 	slow, err := svc.Charge(ctx, charge("slow", 1000, "tok_slow"))
 	if err != nil {
@@ -406,7 +556,8 @@ func TestRefundOfProcessingPaymentIsRetryableWithSameKey(t *testing.T) {
 		t.Fatalf("refund of a processing payment: %d %s", early.Status, early.Body)
 	}
 
-	resolveAsCaptured(t, e, p.ID)
+	startRecovery(t, svc, 5*time.Second)
+	waitForPayment(t, svc, p.ID, domain.StatusCaptured)
 
 	later, err := svc.Refund(ctx, refund)
 	if err != nil {
@@ -414,44 +565,5 @@ func TestRefundOfProcessingPaymentIsRetryableWithSameKey(t *testing.T) {
 	}
 	if r := decode[app.RefundJSON](t, later); later.Status != http.StatusCreated || r.Status != domain.RefundStatusCompleted {
 		t.Fatalf("same key after capture: %d %s", later.Status, later.Body)
-	}
-}
-
-// resolveAsCaptured stands in for stage 3's inquiry: the bank approved the attempt that timed out.
-func resolveAsCaptured(t *testing.T, e env, paymentID uuid.UUID) {
-	t.Helper()
-	records, err := eventstore.Load(t.Context(), e.pool, paymentID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p := domain.Rebuild(eventstore.Events(records))
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, e.bankURL+"/v1/charges/"+p.Attempt.ID.String(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	var charged struct {
-		BankRef string `json:"bank_ref"`
-	}
-	if err = json.NewDecoder(resp.Body).Decode(&charged); err != nil || charged.BankRef == "" {
-		t.Fatalf("bank-sim charge for %s: %+v %v", p.Attempt.ID, charged, err)
-	}
-	fee, err := money.Fee(p.Amount, 290, 30)
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = db.InTx(t.Context(), e.pool, func(tx pgx.Tx) error {
-		_, appendErr := eventstore.Append(t.Context(), tx, paymentID, p.Version, []domain.Event{
-			domain.AttemptApproved{AttemptID: p.Attempt.ID, BankRef: charged.BankRef},
-			domain.PaymentCaptured{Amount: p.Amount, Fee: fee},
-		}, eventstore.Metadata{CorrelationID: paymentID.String(), MerchantID: p.MerchantID})
-		return appendErr
-	})
-	if err != nil {
-		t.Fatal(err)
 	}
 }

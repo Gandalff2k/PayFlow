@@ -46,6 +46,7 @@
     <button data-tab="balances">Balances</button>
     <button data-tab="subs">Subscriptions</button>
     <button data-tab="webhooks">Webhooks</button>
+    <button data-tab="banks">Banks</button>
   </nav>
   <div style="margin-left:auto; min-width:160px">
     <select id="merchant"><option>m_demo_1</option><option>m_demo_2</option></select>
@@ -63,6 +64,9 @@
           <option value="tok_do_not_honor">tok_do_not_honor — soft decline</option>
           <option value="tok_stolen">tok_stolen — hard decline</option>
           <option value="tok_slow">tok_slow — bank times out (202)</option>
+          <option value="script:do_not_honor,approved">scripted: bank_a declines, bank_b approves (failover)</option>
+          <option value="script:slow,approved">scripted: approves after the timeout (inquiry captures it)</option>
+          <option value="script:lost,approved">scripted: lost, the bank never receives it (reversal)</option>
         </select></div>
     </div>
     <label>Description</label><input id="description" value="Order 42">
@@ -90,6 +94,12 @@
     <pre id="refund-result" class="hidden"></pre>
     <h3>Timeline</h3>
     <ol class="timeline" id="timeline"></ol>
+  </section>
+
+  <section id="tab-banks" class="card hidden">
+    <table><thead><tr><th>Bank</th><th>Mode</th><th></th></tr></thead><tbody id="banks"></tbody></table>
+    <p class="muted">down: every charge declines with processing_error, so payments fail over to the next bank.
+      slow: every charge answers after the timeout, so payments inquire instead of failing over.</p>
   </section>
 
   <section id="tab-balances" class="card hidden">
@@ -188,13 +198,23 @@ function show(tab) {
   if (tab === "detail") { timer = setInterval(() => loadDetail(current), 2000); }
   if (tab === "subs") { loadPlans(); loadSubs(); timer = setInterval(loadSubs, 2000); }
   if (tab === "webhooks") { loadWebhooks(); timer = setInterval(loadWebhooks, 2000); }
+  if (tab === "banks") loadBanks();
 }
 for (const b of document.querySelectorAll("nav button")) b.onclick = () => show(b.dataset.tab);
 $("merchant").onchange = () => show("list");
 
+// A scripted preset gets a fresh token each time, so its script starts from the first step.
+async function cardToken(choice) {
+  if (!choice.startsWith("script:")) return choice;
+  const token = "tok_script_" + crypto.randomUUID().slice(0, 8);
+  await api(`/api/bank-sim/v1/test/cards/${token}/script`, { method: "PUT",
+    body: JSON.stringify({ outcomes: choice.slice("script:".length).split(",") }) });
+  return token;
+}
+
 async function create(key) {
   const body = { amount: { minor: Number($("amount").value), currency: $("currency").value },
-                 card_token: $("token").value, description: $("description").value };
+                 card_token: await cardToken($("token").value), description: $("description").value };
   lastCreate = { key, body: JSON.stringify(body) };
   $("replay").disabled = false;
   const res = await api("/api/payments/v1/payments", { method: "POST", body: lastCreate.body, headers: { "Idempotency-Key": key } });
@@ -203,7 +223,11 @@ async function create(key) {
   $("create-result").textContent = res.status + "\n" + JSON.stringify(res.body, null, 2);
 }
 $("pay").onclick = () => create(submitKey("pay"));
-$("replay").onclick = () => lastCreate && create(lastCreate.key);
+$("replay").onclick = async () => {
+  if (!lastCreate) return;
+  const res = await api("/api/payments/v1/payments", { method: "POST", body: lastCreate.body, headers: { "Idempotency-Key": lastCreate.key } });
+  $("create-result").textContent = res.status + "\n" + JSON.stringify(res.body, null, 2);
+};
 
 async function loadList() {
   const res = await api("/api/payments/v1/payments?limit=50");
@@ -226,6 +250,9 @@ async function loadDetail(id) {
     <h2 class="s-${esc(p.status)}">${esc(p.status)} · ${esc(fmt(p.amount))}</h2>
     <p class="mono">${esc(p.id)}</p>
     <p>Fee ${esc(fmt(p.fee))} · Refunded ${esc(fmt(p.refunded))}${p.decline ? " · Decline " + esc(p.decline.category + "/" + p.decline.code) : ""}</p>
+    <table><tr><th>Attempt</th><th>Bank</th><th>Status</th><th>Decline</th><th>Inquiries</th></tr>${p.attempts.map((a) =>
+      `<tr><td class="mono">${esc(a.id)}</td><td>${esc(a.bank)}</td><td class="s-${a.status === "approved" ? "captured" : a.status === "declined" || a.status === "reversed" ? "declined" : "pending"}">${esc(a.status)}</td>
+      <td>${a.decline ? esc(a.decline.category + "/" + a.decline.code) : ""}</td><td>${esc(a.inquiries)}</td></tr>`).join("")}</table>
     ${p.refunds.length ? "<table><tr><th>Refund</th><th>Status</th><th>Amount</th></tr>" + p.refunds.map((r) =>
       `<tr><td class="mono">${esc(r.id)}</td><td class="s-${esc(r.status)}">${esc(r.status)}</td><td>${esc(fmt(r.amount))}</td></tr>`).join("") + "</table>" : ""}`;
   $("timeline").innerHTML = p.timeline.map((e) => `
@@ -248,6 +275,18 @@ $("refund").onclick = async () => {
   $("refund-result").textContent = res.status + "\n" + JSON.stringify(res.body, null, 2);
   loadDetail(current);
 };
+
+async function loadBanks() {
+  const res = await api("/api/bank-sim/v1/test/banks");
+  if (res.status !== 200) return;
+  $("banks").innerHTML = res.body.map((b) => `
+    <tr><td>${esc(b.bank)}</td><td class="s-${b.mode === "normal" ? "captured" : "declined"}">${esc(b.mode)}</td>
+    <td>${["normal", "down", "slow"].map((m) => `<button data-bank="${esc(b.bank)}" data-mode="${m}">${m}</button>`).join(" ")}</td></tr>`).join("");
+  for (const btn of document.querySelectorAll("#banks button")) btn.onclick = async () => {
+    await api(`/api/bank-sim/v1/test/banks/${btn.dataset.bank}/mode`, { method: "PUT", body: JSON.stringify({ mode: btn.dataset.mode }) });
+    loadBanks();
+  };
+}
 
 async function loadBalances() {
   const res = await api(`/api/ledger/v1/merchants/${merchant()}/balances`);

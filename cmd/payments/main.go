@@ -28,10 +28,15 @@ func main() {
 }
 
 type settings struct {
-	databaseURL, kafkaBrokers, bankURL, bankName string
-	bankTimeout, lease                           time.Duration
-	feeBPS, feeFixed                             int
-	relay                                        outbox.RelayConfig
+	databaseURL, kafkaBrokers string
+	banks                     []bank.Endpoint
+	routes                    bank.Routes
+	bankTimeout, budget       time.Duration
+	lease                     time.Duration
+	inquiries                 []time.Duration
+	feeBPS, feeFixed          int
+	relay                     outbox.RelayConfig
+	recovery                  app.RecoveryConfig
 }
 
 func loadSettings() (settings, error) {
@@ -49,10 +54,26 @@ func loadSettings() (settings, error) {
 	collect(err)
 	s.kafkaBrokers, err = config.Required("KAFKA_BROKERS")
 	collect(err)
-	s.bankURL, err = config.Required("BANK_URL")
+	banks, err := config.Required("BANKS")
 	collect(err)
-	s.bankName = config.String("BANK_NAME", "bank_a")
+	if err == nil {
+		s.banks, err = bank.ParseEndpoints(banks)
+		collect(err)
+	}
+	if err == nil {
+		s.routes, err = bank.ParseRoutes(config.String("BANK_ROUTES", ""), s.banks)
+		collect(err)
+	}
 	s.bankTimeout, err = config.Duration("BANK_TIMEOUT", 3*time.Second)
+	collect(err)
+	s.budget, err = config.Duration("PAYMENT_BUDGET", 5*time.Second)
+	collect(err)
+	s.inquiries, err = config.Durations("INQUIRY_SCHEDULE", []time.Duration{5 * time.Second, 10 * time.Second, 30 * time.Second, time.Minute, 5 * time.Minute})
+	collect(err)
+	s.recovery.BatchSize = 50
+	s.recovery.PollInterval, err = config.Duration("RECOVERY_POLL_INTERVAL", 500*time.Millisecond)
+	collect(err)
+	s.recovery.Lease, err = config.Duration("RECOVERY_LEASE", 30*time.Second)
 	collect(err)
 	s.lease, err = config.Duration("IDEMPOTENCY_LEASE", 15*time.Second)
 	collect(err)
@@ -65,8 +86,13 @@ func loadSettings() (settings, error) {
 	if len(errs) > 0 {
 		return s, fmt.Errorf("config: %w", errors.Join(errs...))
 	}
-	if s.lease <= s.bankTimeout {
-		return s, fmt.Errorf("config: IDEMPOTENCY_LEASE (%s) must exceed BANK_TIMEOUT (%s)", s.lease, s.bankTimeout)
+	switch {
+	case s.lease <= s.budget:
+		return s, fmt.Errorf("config: IDEMPOTENCY_LEASE (%s) must exceed PAYMENT_BUDGET (%s)", s.lease, s.budget)
+	case s.recovery.Lease <= s.bankTimeout:
+		return s, fmt.Errorf("config: RECOVERY_LEASE (%s) must exceed BANK_TIMEOUT (%s)", s.recovery.Lease, s.bankTimeout)
+	case len(s.inquiries) == 0:
+		return s, errors.New("config: INQUIRY_SCHEDULE needs at least one delay")
 	}
 	return s, nil
 }
@@ -86,11 +112,18 @@ func initPayments(ctx context.Context, env platform.Env) (platform.Components, e
 		return platform.Components{}, err
 	}
 
-	svc := app.NewService(pool, bank.NewClient(cfg.bankURL, cfg.bankTimeout, env.Registry), app.Config{
-		BankName:         cfg.bankName,
+	banks := map[string]app.Bank{}
+	for name, c := range bank.NewClients(cfg.banks, cfg.bankTimeout, env.Registry) {
+		banks[name] = c
+	}
+	svc := app.NewService(pool, banks, app.Config{
+		Routes:           cfg.routes,
 		Pricing:          domain.Pricing{BPS: int64(cfg.feeBPS), FixedMinor: int64(cfg.feeFixed)},
 		IdempotencyLease: cfg.lease,
-	})
+		PaymentBudget:    cfg.budget,
+		InquirySchedule:  cfg.inquiries,
+	}, env.Registry)
+	recovery := svc.NewRecovery(cfg.recovery, env.Log, env.Registry)
 	api := httpapi.New(svc, env.Log, env.Registry)
 	relay := outbox.NewRelay(pool, producer, cfg.relay, env.Log, env.Registry)
 	renewalConsumer, err := kafka.NewConsumer(kafka.ConsumerConfig{
@@ -101,7 +134,7 @@ func initPayments(ctx context.Context, env platform.Env) (platform.Components, e
 		// lease runs out; retrying past the lease resumes it instead of dead-lettering it.
 		MaxAttempts:    kafka.AttemptsToOutlast(cfg.lease, renewalBackoff),
 		BaseBackoff:    renewalBackoff,
-		HandlerTimeout: cfg.bankTimeout + 10*time.Second,
+		HandlerTimeout: cfg.budget + 10*time.Second,
 	}, renewals.Handler{Payments: svc}.Handle, env.Log, env.Registry)
 	if err != nil {
 		producer.Close()
@@ -114,6 +147,7 @@ func initPayments(ctx context.Context, env platform.Env) (platform.Components, e
 		Workers: []platform.Worker{
 			{Name: "outbox-relay", Run: relay.Run},
 			{Name: "renewals-consumer", Run: renewalConsumer.Run},
+			{Name: "bank-recovery", Run: recovery.Run},
 		},
 		Routes: api.Routes,
 		Close: func() {
