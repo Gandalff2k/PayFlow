@@ -29,7 +29,7 @@ func newPayment(t *testing.T, minor int64) Payment {
 	t.Helper()
 	return mustDecide(t, Payment{}, Create{
 		PaymentID: uuid.New(), AttemptID: uuid.New(), MerchantID: "m_1",
-		Amount: money.New(minor, money.USD), CardToken: "tok_ok", Bank: "bank_a",
+		Amount: money.New(minor, money.USD), CardToken: "tok_ok", Bank: "bank_a", Risk: Risk{Decision: RiskApprove},
 	})
 }
 
@@ -48,7 +48,7 @@ func next(bank string) *NextAttempt { return &NextAttempt{AttemptID: uuid.New(),
 
 func TestCaptureFlow(t *testing.T) {
 	p := newPayment(t, 1099)
-	if p.Status != StatusProcessing || p.Attempt().Status != AttemptStatusStarted || p.Version != 2 {
+	if p.Status != StatusProcessing || p.Attempt().Status != AttemptStatusStarted || p.Version != 3 || p.Risk.Decision != RiskApprove {
 		t.Fatalf("after create: %+v", p)
 	}
 	id := p.Attempt().ID
@@ -183,6 +183,42 @@ func TestCrashedAttemptCanBeInquiredWithoutATimeout(t *testing.T) {
 	}
 }
 
+func TestRiskDecisionsAtCreate(t *testing.T) {
+	create := func(risk Risk) Payment {
+		return mustDecide(t, Payment{}, Create{
+			PaymentID: uuid.New(), AttemptID: uuid.New(), MerchantID: "m_1", Amount: money.New(100, money.USD),
+			CardToken: "tok_ok", Bank: "bank_a", Customer: Customer{DeviceID: "dev_1"}, Risk: risk,
+		})
+	}
+	fraud := create(Risk{Decision: RiskDecline, Rules: []string{"device_card_velocity"}})
+	if fraud.Status != StatusDeclined || len(fraud.Attempts) != 0 || fraud.Decline.Code != CodeFraudSuspected ||
+		fraud.Decline.Category != DeclineHard || fraud.Decline.Bank != "" || fraud.Customer.DeviceID != "dev_1" {
+		t.Fatalf("fraud decline: %+v", fraud)
+	}
+	closed := create(Risk{Decision: RiskDecline, Unavailable: true})
+	if closed.Decline.Code != CodeRiskUnavailable || closed.Decline.Category != DeclineSoft {
+		t.Fatalf("fail-closed: %+v", closed.Decline)
+	}
+	open := create(Risk{Decision: RiskApprove, Unavailable: true})
+	if open.Status != StatusProcessing || open.Attempt().Bank != "bank_a" || !open.Risk.Unavailable {
+		t.Fatalf("fail-open: %+v", open)
+	}
+	if _, err := Decide(Payment{}, Create{PaymentID: uuid.New(), Amount: money.New(1, money.USD)}); !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("create without a risk decision: %v", err)
+	}
+}
+
+func TestStreamWithoutRiskRebuilds(t *testing.T) {
+	id := uuid.New()
+	p := Rebuild([]Event{
+		PaymentCreated{PaymentID: id, MerchantID: "m", Amount: money.New(100, money.USD), CardToken: "tok_ok"},
+		AttemptStarted{AttemptID: uuid.New(), Bank: "bank_a"},
+	})
+	if p.Risk != nil || p.Status != StatusProcessing || p.Initiator != InitiatorCustomer {
+		t.Fatalf("stage 1 stream: %+v", p)
+	}
+}
+
 func TestRefunds(t *testing.T) {
 	p := captured(t, 1000)
 	first := uuid.New()
@@ -254,6 +290,9 @@ func TestEncodeDecodeRoundTrip(t *testing.T) {
 		AttemptDeclined{AttemptID: uuid.New(), Decline: Decline{Category: DeclineSoft, Code: "do_not_honor", Bank: "bank_a"}},
 		RefundCompleted{RefundID: uuid.New(), Amount: money.New(5, money.JPY), BankRef: "x"},
 		InquiryInconclusive{AttemptID: uuid.New(), Number: 2, Result: "pending"},
+		RiskAssessed{Risk: Risk{Decision: RiskDecline, Rules: []string{"blocklist"}}},
+		PaymentCreated{PaymentID: uuid.New(), MerchantID: "m", Amount: money.New(1, money.USD), CardToken: "t",
+			Customer: Customer{Email: "a@b.c", IP: "1.2.3.4", DeviceID: "d"}},
 		ReversalStarted{AttemptID: uuid.New()},
 		AttemptReversed{AttemptID: uuid.New()},
 	}
@@ -297,14 +336,23 @@ func TestInvariantsProperty(t *testing.T) {
 				history = append(history, e)
 			}
 		}
+		risk := rapid.SampledFrom([]Risk{
+			{Decision: RiskApprove},
+			{Decision: RiskApprove, Unavailable: true},
+			{Decision: RiskDecline, Rules: []string{"device_card_velocity"}},
+			{Decision: RiskDecline, Unavailable: true},
+		}).Draw(t, "risk")
 		apply(Create{PaymentID: uuid.New(), AttemptID: uuid.New(), MerchantID: "m",
-			Amount: money.New(total, money.USD), CardToken: "tok", Bank: "bank_a"})
+			Amount: money.New(total, money.USD), CardToken: "tok", Bank: "bank_a", Risk: risk})
+		if risk.Decision == RiskDecline && (p.Status != StatusDeclined || len(p.Attempts) != 0) {
+			t.Fatalf("risk decline must end the payment before any attempt: %+v", p)
+		}
 
 		steps := rapid.IntRange(0, 40).Draw(t, "steps")
 		for range steps {
 			// Mostly the current attempt, sometimes an older one, as a late answer would be.
 			id := p.Attempt().ID
-			if rapid.IntRange(0, 4).Draw(t, "stale") == 0 {
+			if len(p.Attempts) > 0 && rapid.IntRange(0, 4).Draw(t, "stale") == 0 {
 				id = rapid.SampledFrom(p.Attempts).Draw(t, "older").ID
 			}
 			switch rapid.IntRange(0, 8).Draw(t, "cmd") {

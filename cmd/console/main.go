@@ -20,6 +20,8 @@ func main() {
 				"webhooks":     config.String("WEBHOOKS_URL", "http://localhost:18087"),
 				"bank-sim":     config.String("BANK_SIM_URL", "http://localhost:18089"),
 				"merchant-sim": config.String("MERCHANT_SIM_URL", "http://localhost:18091"),
+				"antifraud":    config.String("ANTIFRAUD_URL", "http://localhost:18092"),
+				"trafficgen":   config.String("TRAFFICGEN_URL", "http://localhost:18094"),
 			})
 			if err != nil {
 				return app.Components{}, err

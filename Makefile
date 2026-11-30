@@ -1,6 +1,6 @@
 COMPOSE := docker compose -f deploy/compose/compose.yaml
 
-.PHONY: build lint test test-integration up down clean logs smoke
+.PHONY: build lint test test-integration up down clean logs smoke proto demo demo-stop
 
 build:
 	go build ./...
@@ -28,3 +28,14 @@ logs:
 
 smoke:
 	./scripts/smoke.sh
+
+# Regenerates Go code from api/proto; CI fails when the committed code differs.
+proto:
+	go tool buf lint
+	go tool buf generate
+
+demo: up
+	./scripts/demo.sh start
+
+demo-stop:
+	./scripts/demo.sh stop

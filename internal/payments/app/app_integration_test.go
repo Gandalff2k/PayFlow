@@ -89,11 +89,30 @@ func (e env) service(banks map[string]app.Bank, lease time.Duration) *app.Servic
 }
 
 func (e env) serviceWithBudget(banks map[string]app.Bank, lease, budget time.Duration) *app.Service {
-	return app.NewService(e.pool, banks, app.Config{
-		Routes: e.routes, Pricing: domain.Pricing{BPS: 290, FixedMinor: 30}, IdempotencyLease: lease,
-		PaymentBudget: budget, InquirySchedule: inquiries,
-	}, prometheus.NewRegistry())
+	return e.serviceWith(banks, approveAll, app.Config{IdempotencyLease: lease, PaymentBudget: budget})
 }
+
+// serviceWith fills in the routes, pricing and inquiry schedule every test shares.
+func (e env) serviceWith(banks map[string]app.Bank, risk app.RiskChecker, cfg app.Config) *app.Service {
+	cfg.Routes, cfg.Pricing, cfg.InquirySchedule = e.routes, domain.Pricing{BPS: 290, FixedMinor: 30}, inquiries
+	if cfg.PaymentBudget == 0 {
+		cfg.PaymentBudget = 2 * time.Second
+	}
+	if cfg.RiskTimeout == 0 {
+		cfg.RiskTimeout = 50 * time.Millisecond
+	}
+	return app.NewService(e.pool, banks, risk, cfg, slog.New(slog.DiscardHandler), prometheus.NewRegistry())
+}
+
+type riskFunc func(context.Context, app.RiskRequest) (domain.Risk, error)
+
+func (f riskFunc) Check(ctx context.Context, req app.RiskRequest) (domain.Risk, error) {
+	return f(ctx, req)
+}
+
+var approveAll = riskFunc(func(context.Context, app.RiskRequest) (domain.Risk, error) {
+	return domain.Risk{Decision: domain.RiskApprove}, nil
+})
 
 // withBank is e.banks with one bank replaced.
 func (e env) withBank(name string, b app.Bank) map[string]app.Bank {
@@ -308,7 +327,7 @@ func TestChargeOutcomesAndReplay(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("get: %v %v", found, err)
 	}
-	if len(got.Timeline) != 4 || got.Timeline[0].Type != "PaymentCreated" {
+	if len(got.Timeline) != 5 || got.Timeline[0].Type != "PaymentCreated" || got.Timeline[1].Type != "RiskAssessed" {
 		t.Fatalf("timeline: %+v", got.Timeline)
 	}
 	if _, found, _ := svc.Get(ctx, "someone_else", p.ID); found {
@@ -406,13 +425,7 @@ func TestResumeAfterCrashChargesOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var started struct {
-		AttemptID uuid.UUID `json:"attempt_id"`
-	}
-	if err = json.Unmarshal(got.Timeline[1].Data, &started); err != nil {
-		t.Fatal(err)
-	}
-	httpReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, e.bankURL+"/banks/bank_a/v1/charges/"+started.AttemptID.String(), nil)
+	httpReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, e.bankURL+"/banks/bank_a/v1/charges/"+got.Attempts[0].ID.String(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

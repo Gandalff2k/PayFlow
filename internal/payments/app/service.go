@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -39,6 +40,12 @@ type Config struct {
 	// InquirySchedule holds the delay before each inquiry after a timeout; when it runs out the
 	// attempt is reversed.
 	InquirySchedule []time.Duration
+	RiskTimeout     time.Duration
+	// FailClosed lists merchants whose payments are declined when antifraud does not answer;
+	// everyone else's go ahead.
+	FailClosed map[string]bool
+	// NoFailover lists merchants whose payments stop at the first bank's decline.
+	NoFailover map[string]bool
 }
 
 // A failover attempt shorter than this would mostly time out, and a timeout cannot fail over.
@@ -47,17 +54,21 @@ const minAttemptTime = time.Second
 type Service struct {
 	pool  *pgxpool.Pool
 	banks map[string]Bank
+	risk  RiskChecker
+	log   *slog.Logger
 	idem  idempotency.Store
 	cfg   Config
 	now   func() time.Time
 
-	attempts  *prometheus.CounterVec
-	failovers *prometheus.CounterVec
+	attempts     *prometheus.CounterVec
+	failovers    *prometheus.CounterVec
+	riskChecks   *prometheus.CounterVec
+	riskDuration prometheus.Histogram
 }
 
-func NewService(pool *pgxpool.Pool, banks map[string]Bank, cfg Config, reg prometheus.Registerer) *Service {
+func NewService(pool *pgxpool.Pool, banks map[string]Bank, risk RiskChecker, cfg Config, log *slog.Logger, reg prometheus.Registerer) *Service {
 	s := &Service{
-		pool: pool, banks: banks, idem: idempotency.Store{Lease: cfg.IdempotencyLease}, cfg: cfg, now: time.Now,
+		pool: pool, banks: banks, risk: risk, log: log, idem: idempotency.Store{Lease: cfg.IdempotencyLease}, cfg: cfg, now: time.Now,
 		attempts: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "payments_attempts_total", Help: "Charge attempts by bank and outcome.",
 		}, []string{"bank", "outcome"}),
@@ -65,7 +76,14 @@ func NewService(pool *pgxpool.Pool, banks map[string]Bank, cfg Config, reg prome
 			Name: "payments_failovers_total", Help: "Failovers from one bank to the next.",
 		}, []string{"from", "to"}),
 	}
-	reg.MustRegister(s.attempts, s.failovers)
+	s.riskChecks = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "payments_risk_checks_total", Help: "Antifraud checks by decision, whether antifraud answered, and fail policy.",
+	}, []string{"decision", "result", "policy"})
+	s.riskDuration = prometheus.NewHistogram(prometheus.HistogramOpts{
+		Name: "payments_risk_check_duration_seconds", Help: "Antifraud Check duration seen by payments.",
+		Buckets: []float64{.001, .0025, .005, .01, .02, .03, .05, .075, .1},
+	})
+	reg.MustRegister(s.attempts, s.failovers, s.riskChecks, s.riskDuration)
 	return s
 }
 
@@ -89,6 +107,7 @@ type ChargeRequest struct {
 	Initiator      domain.Initiator
 	SubscriptionID *uuid.UUID
 	RenewalID      *uuid.UUID
+	Customer       domain.Customer
 }
 
 type RefundRequest struct {
@@ -107,70 +126,108 @@ func (s *Service) Charge(ctx context.Context, req ChargeRequest) (Response, erro
 		Amount         money.Amount     `json:"amount"`
 		CardToken      string           `json:"card_token"`
 		Description    string           `json:"description"`
+		Customer       domain.Customer  `json:"customer"`
 		Initiator      domain.Initiator `json:"initiator"`
 		SubscriptionID *uuid.UUID       `json:"subscription_id"`
 		RenewalID      *uuid.UUID       `json:"renewal_id"`
-	}{req.Amount, req.CardToken, req.Description, req.Initiator, req.SubscriptionID, req.RenewalID})
+	}{req.Amount, req.CardToken, req.Description, req.Customer, req.Initiator, req.SubscriptionID, req.RenewalID})
 	if err != nil {
 		return Response{}, err
 	}
-	paymentID, attemptID, err := newIDs()
+	paymentID, err := uuid.NewV7()
 	if err != nil {
-		return Response{}, err
+		return Response{}, fmt.Errorf("payment id: %w", err)
 	}
 	logging.SetCorrelationID(ctx, paymentID.String())
 
-	var (
-		claim   idempotency.Result
-		created snapshot
-	)
+	// The key is claimed and committed on its own, before the antifraud call: a request repeated
+	// with the same key must not be checked (and counted) a second time.
+	var claim idempotency.Result
 	err = db.InTx(ctx, s.pool, func(tx pgx.Tx) (txErr error) {
-		claim, created, txErr = s.createPayment(ctx, tx, req, hash, paymentID, attemptID)
+		claim, txErr = s.idem.Begin(ctx, tx, req.MerchantID, req.IdempotencyKey, hash, paymentID)
 		return txErr
 	})
 	if err != nil {
 		return Response{}, err
 	}
-	if claim.ResourceID != uuid.Nil {
-		logging.SetCorrelationID(ctx, claim.ResourceID.String())
-	}
+	logging.SetCorrelationID(ctx, claim.ResourceID.String())
 	if resp, settled := settledByClaim(claim); settled {
 		return resp, nil
 	}
+	snap := snapshot{}
 	if claim.Outcome == idempotency.TakenOver {
-		if created, err = loadSnapshot(ctx, s.pool, claim.ResourceID); err != nil {
+		if snap, err = loadSnapshot(ctx, s.pool, claim.ResourceID); err != nil {
 			return Response{}, err
 		}
 	}
-	return s.continueCharge(ctx, req.MerchantID, req.IdempotencyKey, created)
+	if !snap.payment.Exists() {
+		// A fresh claim, or a takeover of a request that died before creating the payment: nothing
+		// was charged, so check and create now.
+		var resp Response
+		if snap, resp, err = s.createPayment(ctx, req, claim.ResourceID); err != nil || resp.Status != 0 {
+			return resp, err
+		}
+	}
+	return s.continueCharge(ctx, req.MerchantID, req.IdempotencyKey, snap)
 }
 
-func (s *Service) createPayment(ctx context.Context, tx pgx.Tx, req ChargeRequest, hash []byte, paymentID, attemptID uuid.UUID) (idempotency.Result, snapshot, error) {
-	claim, err := s.idem.Begin(ctx, tx, req.MerchantID, req.IdempotencyKey, hash, paymentID)
-	if err != nil || claim.Outcome != idempotency.Acquired {
-		return claim, snapshot{}, err
-	}
+// createPayment asks antifraud, then creates the payment with the decision in one transaction. A
+// declined payment is over at once: its response is stored and returned (resp.Status != 0).
+func (s *Service) createPayment(ctx context.Context, req ChargeRequest, paymentID uuid.UUID) (snapshot, Response, error) {
 	firstBank, ok := s.cfg.Routes.Next(req.Amount.Currency, nil)
 	if !ok {
-		return claim, snapshot{}, fmt.Errorf("no bank route for %s", req.Amount.Currency.Code())
+		return snapshot{}, Response{}, fmt.Errorf("no bank route for %s", req.Amount.Currency.Code())
 	}
+	attemptID, err := uuid.NewV7()
+	if err != nil {
+		return snapshot{}, Response{}, fmt.Errorf("attempt id: %w", err)
+	}
+	risk := s.assessRisk(ctx, RiskRequest{
+		PaymentID: paymentID, MerchantID: req.MerchantID, Amount: req.Amount, CardToken: req.CardToken,
+		Initiator: req.Initiator, Customer: req.Customer,
+	})
 	events, err := domain.Decide(domain.Payment{}, domain.Create{
 		PaymentID: paymentID, AttemptID: attemptID, MerchantID: req.MerchantID, Amount: req.Amount,
-		CardToken: req.CardToken, Description: req.Description, Bank: firstBank,
-		Initiator: req.Initiator, SubscriptionID: req.SubscriptionID, RenewalID: req.RenewalID,
+		CardToken: req.CardToken, Description: req.Description, Customer: req.Customer, Bank: firstBank,
+		Initiator: req.Initiator, SubscriptionID: req.SubscriptionID, RenewalID: req.RenewalID, Risk: risk,
 	})
 	if err != nil {
-		return claim, snapshot{}, err
+		return snapshot{}, Response{}, err
 	}
-	appended, err := eventstore.Append(ctx, tx, paymentID, 0, events, metadata(req.MerchantID, paymentID))
-	if err != nil {
-		return claim, snapshot{}, err
+	var (
+		created snapshot
+		resp    Response
+	)
+	err = db.InTx(ctx, s.pool, func(tx pgx.Tx) error {
+		appended, txErr := eventstore.Append(ctx, tx, paymentID, 0, events, metadata(req.MerchantID, paymentID))
+		if txErr != nil {
+			return txErr
+		}
+		created = newSnapshot(appended)
+		if txErr = project(ctx, tx, created); txErr != nil {
+			return txErr
+		}
+		if txErr = s.syncChecks(ctx, tx, created.payment, appended); txErr != nil {
+			return txErr
+		}
+		msgs, txErr := integrationMessages(created.payment, appended)
+		if txErr != nil {
+			return txErr
+		}
+		if txErr = outbox.Write(ctx, tx, msgs...); txErr != nil {
+			return txErr
+		}
+		if created.payment.Status == domain.StatusDeclined {
+			resp = renderCharge(created)
+			return s.idem.Complete(ctx, tx, req.MerchantID, req.IdempotencyKey, resp.Status, resp.Body)
+		}
+		return nil
+	})
+	if errors.Is(err, eventstore.ErrVersionConflict) {
+		// Another request that took this key over created the payment first.
+		return snapshot{}, inProgressResponse(), nil
 	}
-	created := newSnapshot(appended)
-	if err = project(ctx, tx, created); err != nil {
-		return claim, snapshot{}, err
-	}
-	return claim, created, s.syncChecks(ctx, tx, created.payment, appended)
+	return created, resp, err
 }
 
 // continueCharge is both the normal path after the payment is created and the recovery point for
@@ -231,7 +288,7 @@ func (s *Service) chargeAttempt(ctx context.Context, p domain.Payment, a domain.
 		code = result.DeclineCode
 	}
 	cmd := domain.RecordDecline{AttemptID: a.ID, Code: code}
-	if !domain.FailsOver(code) || budgetEnd.Sub(s.now()) < minAttemptTime {
+	if !domain.FailsOver(code) || s.cfg.NoFailover[p.MerchantID] || budgetEnd.Sub(s.now()) < minAttemptTime {
 		return cmd, nil
 	}
 	if nextBank, found := s.cfg.Routes.Next(p.Amount.Currency, p.TriedBanks()); found {
@@ -586,16 +643,4 @@ func ErrorResponse(status int, code, message string, fields map[string]string) R
 
 func metadata(merchantID string, paymentID uuid.UUID) eventstore.Metadata {
 	return eventstore.Metadata{CorrelationID: paymentID.String(), MerchantID: merchantID}
-}
-
-func newIDs() (uuid.UUID, uuid.UUID, error) {
-	a, err := uuid.NewV7()
-	if err != nil {
-		return uuid.Nil, uuid.Nil, fmt.Errorf("new id: %w", err)
-	}
-	b, err := uuid.NewV7()
-	if err != nil {
-		return uuid.Nil, uuid.Nil, fmt.Errorf("new id: %w", err)
-	}
-	return a, b, nil
 }

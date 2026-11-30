@@ -24,7 +24,11 @@ func main() {
 				return app.Components{}, err
 			}
 			banks := strings.Split(config.String("BANK_NAMES", "bank_a,bank_b,bank_c"), ",")
-			sim := banksim.New(banksim.Config{Banks: banks, Latency: latency, SlowDelay: slow}, env.Registry)
+			profiles, err := banksim.ParseProfiles(config.String("BANK_PROFILES", ""))
+			if err != nil {
+				return app.Components{}, err
+			}
+			sim := banksim.New(banksim.Config{Banks: banks, Latency: latency, SlowDelay: slow, Profiles: profiles}, env.Registry)
 			return app.Components{Routes: sim.Routes}, nil
 		},
 	})

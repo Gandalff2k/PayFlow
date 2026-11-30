@@ -47,9 +47,10 @@
     <button data-tab="subs">Subscriptions</button>
     <button data-tab="webhooks">Webhooks</button>
     <button data-tab="banks">Banks</button>
+    <button data-tab="fraud">Fraud</button>
   </nav>
   <div style="margin-left:auto; min-width:160px">
-    <select id="merchant"><option>m_demo_1</option><option>m_demo_2</option></select>
+    <select id="merchant"><option>m_demo_1</option><option>m_demo_2</option><option>m_shop</option><option>m_shop_nofo</option><option>m_strict</option></select>
   </div>
 </header>
 <main>
@@ -69,6 +70,12 @@
           <option value="script:lost,approved">scripted: lost, the bank never receives it (reversal)</option>
         </select></div>
     </div>
+    <div class="row">
+      <div><label>Customer email</label><input id="cust-email" value="jane@example.com"></div>
+      <div><label>Customer IP</label><input id="cust-ip" value="203.0.113.7"></div>
+      <div><label>Device id</label><input id="cust-device" value="dev_console"></div>
+    </div>
+    <p class="muted">Antifraud declines the 4th distinct card from one device (or the 6th from one IP) within 10 minutes.</p>
     <label>Description</label><input id="description" value="Order 42">
     <button class="primary" id="pay">Pay</button>
     <p class="muted">Each submit gets a new Idempotency-Key (a double click reuses it); "Replay last" resends the previous one.</p>
@@ -94,6 +101,30 @@
     <pre id="refund-result" class="hidden"></pre>
     <h3>Timeline</h3>
     <ol class="timeline" id="timeline"></ol>
+  </section>
+
+  <section id="tab-fraud" class="hidden">
+    <div class="card">
+      <h3>Traffic generator</h3>
+      <table><thead><tr><th>Scenario</th><th>Label</th><th>Rate (payments/s)</th><th></th></tr></thead><tbody id="scenarios"></tbody></table>
+      <p class="muted">legit: 1000 customers alternating between m_shop (failover) and m_shop_nofo (no failover).
+        card_testing: bursts of 15 new cards from one device and IP. Live quality numbers are on the Grafana dashboard.</p>
+    </div>
+    <div class="card">
+      <h3>Blocklist</h3>
+      <div class="row">
+        <div><label>Kind</label><select id="bl-kind"><option>email</option><option>device</option><option>ip</option><option>card</option></select></div>
+        <div><label>Value</label><input id="bl-value"></div>
+        <div><label>Reason</label><input id="bl-reason" value="manual"></div>
+      </div>
+      <button class="primary" id="bl-add">Block</button>
+      <table><thead><tr><th>Kind</th><th>Value</th><th>Reason</th><th></th></tr></thead><tbody id="blocklist"></tbody></table>
+    </div>
+    <div class="card">
+      <h3>Latest decisions for this merchant</h3>
+      <div class="table-wrap"><table><thead><tr><th>Time</th><th>Decision</th><th>Rules</th><th>Card</th><th>Device</th><th>IP</th><th>Cards (device / ip)</th><th>Latency</th><th>Payment</th></tr></thead>
+      <tbody id="decisions"></tbody></table></div>
+    </div>
   </section>
 
   <section id="tab-banks" class="card hidden">
@@ -199,6 +230,7 @@ function show(tab) {
   if (tab === "subs") { loadPlans(); loadSubs(); timer = setInterval(loadSubs, 2000); }
   if (tab === "webhooks") { loadWebhooks(); timer = setInterval(loadWebhooks, 2000); }
   if (tab === "banks") loadBanks();
+  if (tab === "fraud") { loadFraud(); timer = setInterval(loadFraud, 2000); }
 }
 for (const b of document.querySelectorAll("nav button")) b.onclick = () => show(b.dataset.tab);
 $("merchant").onchange = () => show("list");
@@ -214,7 +246,8 @@ async function cardToken(choice) {
 
 async function create(key) {
   const body = { amount: { minor: Number($("amount").value), currency: $("currency").value },
-                 card_token: await cardToken($("token").value), description: $("description").value };
+                 card_token: await cardToken($("token").value), description: $("description").value,
+                 customer: { email: $("cust-email").value, ip: $("cust-ip").value, device_id: $("cust-device").value } };
   lastCreate = { key, body: JSON.stringify(body) };
   $("replay").disabled = false;
   const res = await api("/api/payments/v1/payments", { method: "POST", body: lastCreate.body, headers: { "Idempotency-Key": key } });
@@ -250,6 +283,7 @@ async function loadDetail(id) {
     <h2 class="s-${esc(p.status)}">${esc(p.status)} · ${esc(fmt(p.amount))}</h2>
     <p class="mono">${esc(p.id)}</p>
     <p>Fee ${esc(fmt(p.fee))} · Refunded ${esc(fmt(p.refunded))}${p.decline ? " · Decline " + esc(p.decline.category + "/" + p.decline.code) : ""}</p>
+    <p>Risk: ${p.risk ? esc(p.risk.decision + (p.risk.rules ? " (" + p.risk.rules.join(", ") + ")" : "") + (p.risk.unavailable ? " — antifraud did not answer, merchant policy applied" : "")) : "—"}</p>
     <table><tr><th>Attempt</th><th>Bank</th><th>Status</th><th>Decline</th><th>Inquiries</th></tr>${p.attempts.map((a) =>
       `<tr><td class="mono">${esc(a.id)}</td><td>${esc(a.bank)}</td><td class="s-${a.status === "approved" ? "captured" : a.status === "declined" || a.status === "reversed" ? "declined" : "pending"}">${esc(a.status)}</td>
       <td>${a.decline ? esc(a.decline.category + "/" + a.decline.code) : ""}</td><td>${esc(a.inquiries)}</td></tr>`).join("")}</table>
@@ -274,6 +308,45 @@ $("refund").onclick = async () => {
   $("refund-result").classList.remove("hidden");
   $("refund-result").textContent = res.status + "\n" + JSON.stringify(res.body, null, 2);
   loadDetail(current);
+};
+
+async function loadFraud() {
+  const sc = await api("/api/trafficgen/v1/scenarios");
+  if (sc.status === 200 && !document.activeElement?.closest("#scenarios")) {
+    $("scenarios").innerHTML = sc.body.scenarios.map((x) => `
+      <tr><td>${esc(x.name)}</td><td>${esc(x.label)}</td>
+      <td><input type="number" min="0" max="500" step="0.5" value="${esc(x.rate)}" data-scenario="${esc(x.name)}" style="width:6em"></td>
+      <td><button data-set="${esc(x.name)}">Set</button></td></tr>`).join("");
+    for (const btn of document.querySelectorAll("#scenarios button")) btn.onclick = async () => {
+      const rate = Number(document.querySelector(`#scenarios input[data-scenario="${btn.dataset.set}"]`).value);
+      await api(`/api/trafficgen/v1/scenarios/${btn.dataset.set}`, { method: "PUT", body: JSON.stringify({ rate }) });
+      btn.blur(); loadFraud();
+    };
+  }
+  const bl = await api("/api/antifraud/v1/blocklist");
+  if (bl.status === 200) {
+    $("blocklist").innerHTML = bl.body.entries.map((e) => `
+      <tr><td>${esc(e.kind)}</td><td class="mono">${esc(e.value)}</td><td>${esc(e.reason)}</td>
+      <td><button data-kind="${esc(e.kind)}" data-value="${esc(e.value)}">Remove</button></td></tr>`).join("");
+    for (const btn of document.querySelectorAll("#blocklist button")) btn.onclick = async () => {
+      await api(`/api/antifraud/v1/blocklist/${encodeURIComponent(btn.dataset.kind)}/${encodeURIComponent(btn.dataset.value)}`, { method: "DELETE" });
+      loadFraud();
+    };
+  }
+  const d = await api("/api/antifraud/v1/decisions?limit=50");
+  if (d.status === 200) {
+    $("decisions").innerHTML = d.body.decisions.map((x) => `
+      <tr><td>${esc(new Date(x.created_at).toLocaleTimeString())}</td>
+      <td class="s-${x.decision === "approve" ? "captured" : "declined"}">${esc(x.decision)}</td>
+      <td>${esc(x.rules.join(", "))}</td><td class="mono">${esc(x.card_token)}</td><td class="mono">${esc(x.device_id || "")}</td>
+      <td class="mono">${esc(x.ip || "")}</td><td>${esc(x.device_cards)} / ${esc(x.ip_cards)}</td>
+      <td>${esc((x.latency_us / 1000).toFixed(1))} ms</td><td class="mono">${esc(x.payment_id)}</td></tr>`).join("");
+  }
+}
+$("bl-add").onclick = async () => {
+  const body = { kind: $("bl-kind").value, value: $("bl-value").value, reason: $("bl-reason").value };
+  await api("/api/antifraud/v1/blocklist", { method: "POST", body: JSON.stringify(body) });
+  loadFraud();
 };
 
 async function loadBanks() {

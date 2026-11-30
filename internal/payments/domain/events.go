@@ -19,10 +19,15 @@ type PaymentCreated struct {
 	Amount      money.Amount `json:"amount"`
 	CardToken   string       `json:"card_token"`
 	Description string       `json:"description,omitempty"`
+	Customer    Customer     `json:"customer,omitzero"`
 	// Absent in stage 1 events, which were all customer-initiated.
 	Initiator      Initiator  `json:"initiator,omitempty"`
 	SubscriptionID *uuid.UUID `json:"subscription_id,omitempty"`
 	RenewalID      *uuid.UUID `json:"renewal_id,omitempty"`
+}
+
+type RiskAssessed struct {
+	Risk
 }
 
 type AttemptStarted struct {
@@ -87,6 +92,7 @@ type RefundFailed struct {
 }
 
 func (PaymentCreated) EventType() string      { return "PaymentCreated" }
+func (RiskAssessed) EventType() string        { return "RiskAssessed" }
 func (AttemptStarted) EventType() string      { return "AttemptStarted" }
 func (AttemptApproved) EventType() string     { return "AttemptApproved" }
 func (AttemptDeclined) EventType() string     { return "AttemptDeclined" }
@@ -125,6 +131,7 @@ func Decode(eventType string, payload []byte) (Event, error) {
 
 var decoders = map[string]func([]byte) (Event, error){
 	PaymentCreated{}.EventType():      decodeAs[PaymentCreated],
+	RiskAssessed{}.EventType():        decodeAs[RiskAssessed],
 	AttemptStarted{}.EventType():      decodeAs[AttemptStarted],
 	AttemptApproved{}.EventType():     decodeAs[AttemptApproved],
 	AttemptDeclined{}.EventType():     decodeAs[AttemptDeclined],

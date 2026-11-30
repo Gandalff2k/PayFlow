@@ -58,7 +58,31 @@ const (
 const (
 	CodeBankUnreachable = "bank_unreachable"
 	CodeBankTimeout     = "bank_timeout"
+	CodeFraudSuspected  = "fraud_suspected"
+	CodeRiskUnavailable = "risk_unavailable"
 )
+
+// Customer holds the signals the merchant sent about the person paying; every field is optional.
+type Customer struct {
+	Email    string `json:"email,omitempty"`
+	IP       string `json:"ip,omitempty"`
+	DeviceID string `json:"device_id,omitempty"`
+}
+
+type RiskDecision string
+
+const (
+	RiskApprove RiskDecision = "approve"
+	RiskDecline RiskDecision = "decline"
+)
+
+// Risk is antifraud's answer, or the merchant's fail policy when antifraud did not answer
+// (Unavailable).
+type Risk struct {
+	Decision    RiskDecision `json:"decision"`
+	Rules       []string     `json:"rules,omitempty"`
+	Unavailable bool         `json:"unavailable,omitempty"`
+}
 
 type Decline struct {
 	Category DeclineCategory `json:"category"`
@@ -100,11 +124,14 @@ type Payment struct {
 	Amount      money.Amount
 	CardToken   string
 	Description string
+	Customer    Customer
 	Initiator   Initiator
 	// SubscriptionID and RenewalID are set for renewals; uuid.Nil otherwise.
 	SubscriptionID uuid.UUID
 	RenewalID      uuid.UUID
 	Status         Status
+	// Risk is nil for payments created before antifraud existed.
+	Risk *Risk
 	// Attempts in order, one per bank tried; the last one is current.
 	Attempts []Attempt
 	// Decline is set once the payment is declined: the last attempt's decline, or bank_timeout.

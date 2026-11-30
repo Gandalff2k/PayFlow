@@ -5,8 +5,12 @@ package banksim
 import (
 	"cmp"
 	"encoding/json"
+	"fmt"
+	"hash/fnv"
 	"net/http"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,6 +24,32 @@ type Config struct {
 	Banks     []string
 	Latency   time.Duration
 	SlowDelay time.Duration
+	// Profiles: per bank, a share of otherwise approved charges for plain approving cards
+	// (tok_ok, tok_ok_*) that this bank declines with its own code.
+	Profiles map[string]Profile
+}
+
+type Profile struct {
+	Code string
+	Rate float64
+}
+
+// ParseProfiles reads "bank_a=do_not_honor:0.08;bank_b=do_not_honor:0.03".
+func ParseProfiles(spec string) (map[string]Profile, error) {
+	out := map[string]Profile{}
+	if strings.TrimSpace(spec) == "" {
+		return out, nil
+	}
+	for item := range strings.SplitSeq(spec, ";") {
+		name, rest, ok1 := strings.Cut(strings.TrimSpace(item), "=")
+		code, rate, ok2 := strings.Cut(rest, ":")
+		r, err := strconv.ParseFloat(rate, 64)
+		if !ok1 || !ok2 || err != nil || r < 0 || r > 1 || code == "" {
+			return nil, fmt.Errorf("bank profile %q: want bank=code:rate with rate in [0, 1]", item)
+		}
+		out[name] = Profile{Code: code, Rate: r}
+	}
+	return out, nil
 }
 
 type ChargeRequest struct {
@@ -66,6 +96,7 @@ type capture struct {
 }
 
 type bank struct {
+	name     string
 	mode     string
 	charges  map[string]*charge
 	refunds  map[string]RefundResponse
@@ -97,7 +128,7 @@ func New(cfg Config, reg prometheus.Registerer) *Server {
 		banks:   map[string]*bank{},
 	}
 	for _, name := range cfg.Banks {
-		s.banks[name] = &bank{mode: ModeNormal, charges: map[string]*charge{}, refunds: map[string]RefundResponse{}, captures: map[string]*capture{}}
+		s.banks[name] = &bank{name: name, mode: ModeNormal, charges: map[string]*charge{}, refunds: map[string]RefundResponse{}, captures: map[string]*capture{}}
 	}
 	reg.MustRegister(s.requests)
 	return s
@@ -196,7 +227,10 @@ func (s *Server) newCharge(b *bank, req ChargeRequest) (*charge, bool) {
 		c.result = ChargeResponse{Status: "declined", DeclineCode: "processing_error"}
 		return c, false
 	}
-	outcome := s.nextOutcome(req.CardToken)
+	outcome, scripted := s.nextOutcome(req.CardToken)
+	if p, ok := s.cfg.Profiles[b.name]; ok && !scripted && outcome == "approved" && draw(b.name, req.AttemptID) < p.Rate {
+		outcome = p.Code
+	}
 	if outcome == "lost" {
 		return nil, true
 	}
@@ -215,18 +249,33 @@ func (s *Server) newCharge(b *bank, req ChargeRequest) (*charge, bool) {
 
 // nextOutcome runs under s.mu. A scripted token answers its steps in order across all banks, one
 // per new charge; the last step repeats.
-func (s *Server) nextOutcome(token string) string {
+func (s *Server) nextOutcome(token string) (string, bool) {
 	script, scripted := s.scripts[token]
 	if !scripted {
 		if o, known := tokenOutcomes[token]; known {
-			return o
+			return o, false
 		}
-		return "do_not_honor"
+		// Token families give each simulated customer a card of their own with a known outcome.
+		switch {
+		case strings.HasPrefix(token, "tok_ok_"):
+			return "approved", false
+		case strings.HasPrefix(token, "tok_insufficient_funds_"):
+			return "insufficient_funds", false
+		}
+		return "do_not_honor", false
 	}
 	if len(script) > 1 {
 		s.scripts[token] = script[1:]
 	}
-	return script[0]
+	return script[0], true
+}
+
+// draw maps (bank, attempt) to [0, 1): the same attempt always gets the same answer, as an
+// idempotent bank must give, and runs are reproducible.
+func draw(bank, attemptID string) float64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(bank + "/" + attemptID))
+	return float64(h.Sum64()>>11) / (1 << 53)
 }
 
 func (s *Server) getCharge(w http.ResponseWriter, r *http.Request) {

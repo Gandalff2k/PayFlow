@@ -42,6 +42,12 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
+type approveAll struct{}
+
+func (approveAll) Check(context.Context, app.RiskRequest) (domain.Risk, error) {
+	return domain.Risk{Decision: domain.RiskApprove}, nil
+}
+
 func TestRedeliveredRenewalChargesOnce(t *testing.T) {
 	_, pool := pg.NewDatabase(t, migrations.Payments())
 	mux := http.NewServeMux()
@@ -53,10 +59,11 @@ func TestRedeliveredRenewalChargesOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc := app.NewService(pool, map[string]app.Bank{"bank_a": bank.NewClients(endpoints, time.Second, prometheus.NewRegistry())["bank_a"]}, app.Config{
-		Routes: routes, Pricing: domain.Pricing{BPS: 290, FixedMinor: 30}, IdempotencyLease: 5 * time.Second,
-		PaymentBudget: 3 * time.Second, InquirySchedule: []time.Duration{time.Second},
-	}, prometheus.NewRegistry())
+	svc := app.NewService(pool, map[string]app.Bank{"bank_a": bank.NewClients(endpoints, time.Second, prometheus.NewRegistry())["bank_a"]},
+		approveAll{}, app.Config{
+			Routes: routes, Pricing: domain.Pricing{BPS: 290, FixedMinor: 30}, IdempotencyLease: 5 * time.Second,
+			PaymentBudget: 3 * time.Second, InquirySchedule: []time.Duration{time.Second}, RiskTimeout: time.Second,
+		}, slog.New(slog.DiscardHandler), prometheus.NewRegistry())
 	h := renewals.Handler{Payments: svc}
 
 	due := contracts.RenewalDue{
@@ -103,13 +110,7 @@ func TestRedeliveredRenewalChargesOnce(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("get payment: %v %v", found, err)
 	}
-	var started struct {
-		AttemptID uuid.UUID `json:"attempt_id"`
-	}
-	if err = json.Unmarshal(got.Timeline[1].Data, &started); err != nil {
-		t.Fatal(err)
-	}
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, bankSrv.URL+"/banks/bank_a/v1/charges/"+started.AttemptID.String(), nil)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, bankSrv.URL+"/banks/bank_a/v1/charges/"+got.Attempts[0].ID.String(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,10 +146,12 @@ func TestRenewalOnASlowCardIsCapturedByInquiry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc := app.NewService(pool, map[string]app.Bank{"bank_a": bank.NewClients(endpoints, 300*time.Millisecond, prometheus.NewRegistry())["bank_a"]}, app.Config{
-		Routes: routes, Pricing: domain.Pricing{BPS: 290, FixedMinor: 30}, IdempotencyLease: 5 * time.Second,
-		PaymentBudget: 2 * time.Second, InquirySchedule: []time.Duration{100 * time.Millisecond, 500 * time.Millisecond, 500 * time.Millisecond},
-	}, prometheus.NewRegistry())
+	svc := app.NewService(pool, map[string]app.Bank{"bank_a": bank.NewClients(endpoints, 300*time.Millisecond, prometheus.NewRegistry())["bank_a"]},
+		approveAll{}, app.Config{
+			Routes: routes, Pricing: domain.Pricing{BPS: 290, FixedMinor: 30}, IdempotencyLease: 5 * time.Second,
+			PaymentBudget: 2 * time.Second, InquirySchedule: []time.Duration{100 * time.Millisecond, 500 * time.Millisecond, 500 * time.Millisecond},
+			RiskTimeout: time.Second,
+		}, slog.New(slog.DiscardHandler), prometheus.NewRegistry())
 	ctx, cancel := context.WithCancel(context.Background())
 	recovery := svc.NewRecovery(app.RecoveryConfig{PollInterval: 20 * time.Millisecond, BatchSize: 10, Lease: 5 * time.Second},
 		slog.New(slog.DiscardHandler), prometheus.NewRegistry())

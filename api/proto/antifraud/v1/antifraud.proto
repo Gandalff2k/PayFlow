@@ -1,0 +1,56 @@
+syntax = "proto3";
+
+package antifraud.v1;
+
+option go_package = "github.com/Gandalff2k/PayFlow/internal/gen/antifraud/v1;antifraudv1";
+
+// AntifraudService decides on a payment before it reaches a bank. Callers set a deadline
+// (payments: 50 ms) and apply their own policy when it passes.
+service AntifraudService {
+  // Check is idempotent per payment_id: a repeated call returns the first decision and counts
+  // nothing again.
+  rpc Check(CheckRequest) returns (CheckResponse);
+}
+
+message CheckRequest {
+  string payment_id = 1;
+  string merchant_id = 2;
+  Money amount = 3;
+  string card_token = 4;
+  Initiator initiator = 5;
+  Customer customer = 6;
+}
+
+message Money {
+  int64 minor = 1;
+  string currency = 2;
+}
+
+enum Initiator {
+  INITIATOR_UNSPECIFIED = 0;
+  INITIATOR_CUSTOMER = 1;
+  INITIATOR_MERCHANT = 2;
+}
+
+// Every field is optional; a rule whose signal is missing does not fire.
+message Customer {
+  string email = 1;
+  string ip = 2;
+  string device_id = 3;
+}
+
+message CheckResponse {
+  Decision decision = 1;
+  // Names of the rules that fired; empty on approve.
+  repeated string rules = 2;
+}
+
+enum Decision {
+  DECISION_UNSPECIFIED = 0;
+  DECISION_APPROVE = 1;
+  DECISION_DECLINE = 2;
+  // Reserved for manual review (stage 6); never returned in v1.
+  DECISION_REVIEW = 3;
+  // Reserved for 3DS (stage 8); never returned in v1.
+  DECISION_CHALLENGE = 4;
+}

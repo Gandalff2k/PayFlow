@@ -5,7 +5,8 @@ set -euo pipefail
 
 compose=(docker compose -f deploy/compose/compose.yaml)
 replicas=("payments-1:18081" "payments-2:18082" "ledger-1:18083" "ledger-2:18084" "billing-1:18085" "billing-2:18086"
-  "webhooks-1:18087" "webhooks-2:18088" "bank-sim:18089" "merchant-sim:18091" "console:18080")
+  "webhooks-1:18087" "webhooks-2:18088" "bank-sim:18089" "merchant-sim:18091" "console:18080"
+  "antifraud-1:18092" "antifraud-2:18093" "trafficgen:18094")
 
 cleanup() { "${compose[@]}" down -v --remove-orphans >/dev/null 2>&1 || true; }
 trap cleanup EXIT
@@ -224,6 +225,75 @@ slow_renewal_payment=$(slow_sub "http://localhost:18085/v1/subscriptions/${slow_
 [[ $(curl -fsS -H 'X-Merchant-Id: m_slow_sub' "http://localhost:18081/v1/payments/${slow_renewal_payment}" | field attempts.0.inquiries) -ge 1 ]] ||
   { echo "the renewal payment was captured without an inquiry" >&2; exit 1; }
 echo "ok: a renewal that timed out at the bank was captured by inquiry and activated the subscription"
+
+# Stage 4: antifraud before the bank, labelled traffic, the dashboard, antifraud down.
+shop() { curl -sS -H 'Content-Type: application/json' -H "X-Merchant-Id: $1" "${@:2}"; }
+customer_pay() { # merchant key card email device
+  shop "$1" -H "Idempotency-Key: $2" \
+    -d "{\"amount\":{\"minor\":500,\"currency\":\"USD\"},\"card_token\":\"$3\",\"customer\":{\"email\":\"$4\",\"device_id\":\"$5\",\"ip\":\"203.0.113.50\"}}" \
+    http://localhost:18081/v1/payments
+}
+for i in 1 2 3; do
+  r=$(customer_pay m_fraud "smoke-velocity-$i" "tok_ok_smoke_v$i" v@example.com dev_smoke_velocity)
+  [[ $(field status <<<"$r") == captured ]] || { echo "card $i on one device: $r" >&2; exit 1; }
+done
+fourth=$(customer_pay m_fraud smoke-velocity-4 tok_ok_smoke_v4 v@example.com dev_smoke_velocity)
+[[ $(field status <<<"$fourth") == declined && $(field decline.code <<<"$fourth") == fraud_suspected &&
+   $(field risk.rules.0 <<<"$fourth") == device_card_velocity ]] || { echo "4th card on one device: $fourth" >&2; exit 1; }
+[[ $(curl -fsS http://localhost:18089/v1/test/cards/tok_ok_smoke_v4/charges) == "[]" ]] ||
+  { echo "a fraud decline reached the bank" >&2; exit 1; }
+echo "ok: the 4th distinct card from one device is declined fraud_suspected before any bank call"
+
+curl -fsS -X POST -H 'Content-Type: application/json' -d '{"kind":"email","value":"banned@example.com","reason":"smoke"}' \
+  http://localhost:18092/v1/blocklist >/dev/null
+banned=$(customer_pay m_fraud smoke-banned tok_ok_smoke_banned banned@example.com dev_smoke_banned)
+[[ $(field decline.code <<<"$banned") == fraud_suspected && $(field risk.rules.0 <<<"$banned") == blocklist ]] ||
+  { echo "blocklisted email: $banned" >&2; exit 1; }
+echo "ok: a blocklisted email is declined"
+
+curl -fsS -X PUT -H 'Content-Type: application/json' -d '{"rate":10}' http://localhost:18094/v1/scenarios/legit >/dev/null
+curl -fsS -X PUT -H 'Content-Type: application/json' -d '{"rate":3}' http://localhost:18094/v1/scenarios/card_testing >/dev/null
+sleep 20
+curl -fsS -X PUT -H 'Content-Type: application/json' -d '{"rate":0}' http://localhost:18094/v1/scenarios/legit >/dev/null
+curl -fsS -X PUT -H 'Content-Type: application/json' -d '{"rate":0}' http://localhost:18094/v1/scenarios/card_testing >/dev/null
+sleep 3
+traffic=$(curl -fsS http://localhost:18094/metrics)
+counted() { awk -v want="$1" '$0 ~ /^trafficgen_payments_total\{/ && index($0, want) {s += $2} END {printf "%d", s}' <<<"$traffic"; }
+fraud_caught=$(counted 'label="fraud",merchant="m_shop",outcome="declined_fraud"')
+legit_captured=$(counted 'label="legit",merchant="m_shop",outcome="captured"')
+errors=$(counted 'outcome="error"')
+(( fraud_caught > 0 && legit_captured > 0 && errors == 0 )) ||
+  { echo "trafficgen: fraud caught ${fraud_caught}, legit captured ${legit_captured}, errors ${errors}" >&2; exit 1; }
+echo "ok: trafficgen ran 20 s: ${fraud_caught} card-testing payments declined as fraud, ${legit_captured} legit captured on m_shop"
+
+curl -fsS http://localhost:13000/api/dashboards/uid/payflow-overview >/dev/null
+echo "ok: grafana has the PayFlow overview dashboard"
+
+"${compose[@]}" stop antifraud-1 antifraud-2 >/dev/null 2>&1
+open_pay=$(customer_pay m_open smoke-af-open tok_ok_smoke_open o@example.com dev_smoke_open)
+[[ $(field status <<<"$open_pay") == captured && $(field risk.unavailable <<<"$open_pay") == True ]] ||
+  { echo "fail-open merchant with antifraud down: $open_pay" >&2; exit 1; }
+closed_pay=$(customer_pay m_strict smoke-af-closed tok_ok_smoke_closed c@example.com dev_smoke_closed)
+[[ $(field status <<<"$closed_pay") == declined && $(field decline.code <<<"$closed_pay") == risk_unavailable ]] ||
+  { echo "fail-closed merchant with antifraud down: $closed_pay" >&2; exit 1; }
+"${compose[@]}" start antifraud-1 antifraud-2 >/dev/null 2>&1
+wait_ready 18092
+wait_ready 18093
+echo "ok: antifraud down: fail-open merchant captured, fail-closed merchant declined risk_unavailable"
+
+# Once antifraud is back, payments must use it again within seconds, not keep applying the fail
+# policy while its gRPC client backs off. A fresh card, device and IP each try, so no rule fires.
+back_try=0
+checked_again() {
+  back_try=$((back_try + 1))
+  local r
+  r=$(shop m_strict -H "Idempotency-Key: smoke-af-back-${back_try}" \
+    -d "{\"amount\":{\"minor\":500,\"currency\":\"USD\"},\"card_token\":\"tok_ok_smoke_back_${back_try}\",\"customer\":{\"device_id\":\"dev_smoke_back_${back_try}\",\"ip\":\"198.18.0.${back_try}\"}}" \
+    http://localhost:18081/v1/payments)
+  [[ $(field status <<<"$r") == captured && $(field risk.unavailable <<<"$r" 2>/dev/null || echo False) != True ]]
+}
+wait_until "payments checking with antifraud again after its restart" 5 checked_again
+echo "ok: after antifraud restarts, a fail-closed merchant's payments are checked again within ${back_try}s"
 
 "${compose[@]}" stop payments-1
 code=$(docker inspect -f '{{.State.ExitCode}}' "$("${compose[@]}" ps -aq payments-1)")

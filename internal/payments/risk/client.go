@@ -1,0 +1,72 @@
+// Package risk is payments' gRPC client for antifraud.
+package risk
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
+	"google.golang.org/grpc/credentials/insecure"
+
+	antifraudv1 "github.com/Gandalff2k/PayFlow/internal/gen/antifraud/v1"
+	"github.com/Gandalff2k/PayFlow/internal/payments/app"
+	"github.com/Gandalff2k/PayFlow/internal/payments/domain"
+)
+
+type Client struct {
+	conn *grpc.ClientConn
+	api  antifraudv1.AntifraudServiceClient
+}
+
+// reconnectBackoff caps the wait between reconnects at a second. gRPC's default grows to 120 s,
+// and calls fail at once while no connection is up, so after an antifraud outage every payment
+// would keep getting the fail policy for that long although antifraud was back.
+var reconnectBackoff = backoff.Config{BaseDelay: 100 * time.Millisecond, Multiplier: 1.6, Jitter: 0.2, MaxDelay: time.Second}
+
+// Dial connects lazily. With a dns:/// target every resolved replica gets a connection and calls
+// are spread round robin; gRPC otherwise pins all calls to the first backend it reached.
+func Dial(target string) (*Client, error) {
+	conn, err := grpc.NewClient(target,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultServiceConfig(`{"loadBalancingConfig": [{"round_robin": {}}]}`),
+		grpc.WithConnectParams(grpc.ConnectParams{Backoff: reconnectBackoff, MinConnectTimeout: time.Second}),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("antifraud client %s: %w", target, err)
+	}
+	return &Client{conn: conn, api: antifraudv1.NewAntifraudServiceClient(conn)}, nil
+}
+
+func (c *Client) Close() error { return c.conn.Close() }
+
+func (c *Client) Check(ctx context.Context, req app.RiskRequest) (domain.Risk, error) {
+	initiator := antifraudv1.Initiator_INITIATOR_CUSTOMER
+	if req.Initiator == domain.InitiatorMerchant {
+		initiator = antifraudv1.Initiator_INITIATOR_MERCHANT
+	}
+	resp, err := c.api.Check(ctx, &antifraudv1.CheckRequest{
+		PaymentId:  req.PaymentID.String(),
+		MerchantId: req.MerchantID,
+		Amount:     &antifraudv1.Money{Minor: req.Amount.Minor, Currency: req.Amount.Currency.Code()},
+		CardToken:  req.CardToken,
+		Initiator:  initiator,
+		Customer: &antifraudv1.Customer{
+			Email: req.Customer.Email, Ip: req.Customer.IP, DeviceId: req.Customer.DeviceID,
+		},
+	})
+	if err != nil {
+		return domain.Risk{}, fmt.Errorf("antifraud check: %w", err)
+	}
+	switch resp.GetDecision() {
+	case antifraudv1.Decision_DECISION_APPROVE:
+		return domain.Risk{Decision: domain.RiskApprove}, nil
+	case antifraudv1.Decision_DECISION_DECLINE:
+		return domain.Risk{Decision: domain.RiskDecline, Rules: resp.GetRules()}, nil
+	default:
+		// REVIEW and CHALLENGE arrive with stages 6 and 8; until payments handles them they are
+		// treated like no answer, so the merchant's fail policy decides.
+		return domain.Risk{}, fmt.Errorf("antifraud decision %s not supported yet", resp.GetDecision())
+	}
+}

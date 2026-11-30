@@ -22,8 +22,11 @@ type Create struct {
 	Amount      money.Amount
 	CardToken   string
 	Description string
-	Bank        string
-	Initiator   Initiator
+	Customer    Customer
+	// Bank is the first bank to try; unused when Risk declines.
+	Bank      string
+	Initiator Initiator
+	Risk      Risk
 	// Renewals only.
 	SubscriptionID *uuid.UUID
 	RenewalID      *uuid.UUID
@@ -144,19 +147,31 @@ func decideCreate(p Payment, c Create) ([]Event, error) {
 	if !c.Amount.IsPositive() {
 		return nil, ErrInvalidAmount
 	}
-	return []Event{
-		PaymentCreated{
-			PaymentID:      c.PaymentID,
-			MerchantID:     c.MerchantID,
-			Amount:         c.Amount,
-			CardToken:      c.CardToken,
-			Description:    c.Description,
-			Initiator:      c.Initiator,
-			SubscriptionID: c.SubscriptionID,
-			RenewalID:      c.RenewalID,
-		},
-		AttemptStarted{AttemptID: c.AttemptID, Bank: c.Bank},
-	}, nil
+	created := PaymentCreated{
+		PaymentID:      c.PaymentID,
+		MerchantID:     c.MerchantID,
+		Amount:         c.Amount,
+		CardToken:      c.CardToken,
+		Description:    c.Description,
+		Customer:       c.Customer,
+		Initiator:      c.Initiator,
+		SubscriptionID: c.SubscriptionID,
+		RenewalID:      c.RenewalID,
+	}
+	assessed := RiskAssessed{Risk: c.Risk}
+	switch c.Risk.Decision {
+	case RiskApprove:
+		return []Event{created, assessed, AttemptStarted{AttemptID: c.AttemptID, Bank: c.Bank}}, nil
+	case RiskDecline:
+		// Never reaches a bank, so there is no bank to name and nothing to fail over.
+		decline := Decline{Category: DeclineHard, Code: CodeFraudSuspected}
+		if c.Risk.Unavailable {
+			decline = Decline{Category: DeclineSoft, Code: CodeRiskUnavailable}
+		}
+		return []Event{created, assessed, PaymentDeclined{Decline: decline}}, nil
+	default:
+		return nil, fmt.Errorf("%w: risk decision %q", ErrInvalidTransition, c.Risk.Decision)
+	}
 }
 
 func decideApproval(p Payment, c RecordApproval) ([]Event, error) {
@@ -246,7 +261,7 @@ func requireAttempt(p Payment, cmd Command, id uuid.UUID, allowed ...AttemptStat
 
 func CategorizeDecline(code string) DeclineCategory {
 	switch code {
-	case "insufficient_funds", "do_not_honor", "processing_error", CodeBankUnreachable, CodeBankTimeout:
+	case "insufficient_funds", "do_not_honor", "processing_error", CodeBankUnreachable, CodeBankTimeout, CodeRiskUnavailable:
 		return DeclineSoft
 	default:
 		return DeclineHard
@@ -276,6 +291,7 @@ func Apply(p Payment, e Event) Payment {
 		p.Amount = ev.Amount
 		p.CardToken = ev.CardToken
 		p.Description = ev.Description
+		p.Customer = ev.Customer
 		p.Initiator = ev.Initiator
 		if p.Initiator == "" {
 			p.Initiator = InitiatorCustomer
@@ -289,6 +305,10 @@ func Apply(p Payment, e Event) Payment {
 		p.Status = StatusProcessing
 		p.Fee = money.Zero(ev.Amount.Currency)
 		p.Refunded = money.Zero(ev.Amount.Currency)
+	case RiskAssessed:
+		risk := ev.Risk
+		risk.Rules = slices.Clone(ev.Rules)
+		p.Risk = &risk
 	case AttemptStarted:
 		p.Attempts = append(slices.Clone(p.Attempts), Attempt{ID: ev.AttemptID, Bank: ev.Bank, Status: AttemptStatusStarted})
 	case AttemptApproved:

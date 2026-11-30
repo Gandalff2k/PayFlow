@@ -13,6 +13,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/Gandalff2k/PayFlow/internal/payments/app"
+	"github.com/Gandalff2k/PayFlow/internal/payments/domain"
 	"github.com/Gandalff2k/PayFlow/internal/platform/logging"
 	"github.com/Gandalff2k/PayFlow/internal/platform/money"
 )
@@ -76,13 +77,19 @@ func (h *Handler) createPayment(w http.ResponseWriter, r *http.Request) {
 	fields := map[string]string{}
 	merchantID, key := requestIdentity(r, fields)
 	var body struct {
-		Amount      *amountJSON `json:"amount"`
-		CardToken   string      `json:"card_token"`
-		Description string      `json:"description"`
+		Amount      *amountJSON     `json:"amount"`
+		CardToken   string          `json:"card_token"`
+		Description string          `json:"description"`
+		Customer    domain.Customer `json:"customer"`
 	}
 	if !decodeBody(r, &body, fields) {
 		h.write(w, endpoint, invalid(fields))
 		return
+	}
+	for name, v := range map[string]string{"customer.email": body.Customer.Email, "customer.ip": body.Customer.IP, "customer.device_id": body.Customer.DeviceID} {
+		if len(v) > 255 {
+			fields[name] = "at most 255 characters"
+		}
 	}
 	var amount money.Amount
 	if body.Amount == nil {
@@ -103,7 +110,7 @@ func (h *Handler) createPayment(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := h.svc.Charge(r.Context(), app.ChargeRequest{
 		MerchantID: merchantID, IdempotencyKey: key, Amount: amount,
-		CardToken: body.CardToken, Description: body.Description,
+		CardToken: body.CardToken, Description: body.Description, Customer: body.Customer,
 	})
 	if err != nil {
 		h.fail(w, r, endpoint, err)

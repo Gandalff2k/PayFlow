@@ -20,6 +20,7 @@ import (
 	"github.com/testcontainers/testcontainers-go"
 	tckafka "github.com/testcontainers/testcontainers-go/modules/kafka"
 	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
+	"github.com/testcontainers/testcontainers-go/wait"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 
@@ -171,3 +172,25 @@ func (k *Kafka) ReadAll(t testing.TB, topic string, want int, timeout time.Durat
 		})
 	}
 }
+
+type Redis struct {
+	container testcontainers.Container
+	URL       string
+}
+
+func StartRedis(ctx context.Context) (*Redis, error) {
+	c, err := testcontainers.Run(ctx, "redis:7.4.5",
+		testcontainers.WithExposedPorts("6379/tcp"),
+		testcontainers.WithWaitStrategy(wait.ForListeningPort("6379/tcp")),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("start redis: %w", err)
+	}
+	endpoint, err := c.PortEndpoint(ctx, "6379/tcp", "redis")
+	if err != nil {
+		return nil, fmt.Errorf("redis endpoint: %w", err)
+	}
+	return &Redis{container: c, URL: endpoint}, nil
+}
+
+func (r *Redis) Stop() { _ = testcontainers.TerminateContainer(r.container) }

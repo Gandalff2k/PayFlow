@@ -69,3 +69,14 @@ func Durations(key string, fallback []time.Duration) ([]time.Duration, error) {
 	}
 	return out, nil
 }
+
+// Set reads a comma-separated list, e.g. "m_a,m_b"; empty items are skipped.
+func Set(key string) map[string]bool {
+	out := map[string]bool{}
+	for item := range strings.SplitSeq(os.Getenv(key), ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			out[item] = true
+		}
+	}
+	return out
+}

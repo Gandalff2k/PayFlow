@@ -86,3 +86,14 @@ func TestDurations(t *testing.T) {
 		t.Fatal("want error for a negative delay")
 	}
 }
+
+func TestSet(t *testing.T) {
+	t.Setenv("TEST_SET", " m_a, ,m_b,m_a")
+	got := Set("TEST_SET")
+	if len(got) != 2 || !got["m_a"] || !got["m_b"] {
+		t.Fatalf("got %v", got)
+	}
+	if len(Set("TEST_SET_MISSING")) != 0 {
+		t.Fatal("missing key must be empty")
+	}
+}

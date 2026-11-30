@@ -12,6 +12,7 @@ import (
 	"github.com/Gandalff2k/PayFlow/internal/payments/domain"
 	"github.com/Gandalff2k/PayFlow/internal/payments/httpapi"
 	"github.com/Gandalff2k/PayFlow/internal/payments/renewals"
+	"github.com/Gandalff2k/PayFlow/internal/payments/risk"
 	platform "github.com/Gandalff2k/PayFlow/internal/platform/app"
 	"github.com/Gandalff2k/PayFlow/internal/platform/config"
 	"github.com/Gandalff2k/PayFlow/internal/platform/db"
@@ -36,6 +37,8 @@ type settings struct {
 	inquiries                 []time.Duration
 	feeBPS, feeFixed          int
 	relay                     outbox.RelayConfig
+	antifraudAddr             string
+	riskTimeout               time.Duration
 	recovery                  app.RecoveryConfig
 }
 
@@ -83,6 +86,10 @@ func loadSettings() (settings, error) {
 	collect(err)
 	s.relay, err = outbox.RelayConfigFromEnv()
 	collect(err)
+	s.antifraudAddr, err = config.Required("ANTIFRAUD_ADDR")
+	collect(err)
+	s.riskTimeout, err = config.Duration("ANTIFRAUD_TIMEOUT", 50*time.Millisecond)
+	collect(err)
 	if len(errs) > 0 {
 		return s, fmt.Errorf("config: %w", errors.Join(errs...))
 	}
@@ -112,17 +119,26 @@ func initPayments(ctx context.Context, env platform.Env) (platform.Components, e
 		return platform.Components{}, err
 	}
 
+	antifraud, err := risk.Dial(cfg.antifraudAddr)
+	if err != nil {
+		producer.Close()
+		pool.Close()
+		return platform.Components{}, err
+	}
 	banks := map[string]app.Bank{}
 	for name, c := range bank.NewClients(cfg.banks, cfg.bankTimeout, env.Registry) {
 		banks[name] = c
 	}
-	svc := app.NewService(pool, banks, app.Config{
+	svc := app.NewService(pool, banks, antifraud, app.Config{
 		Routes:           cfg.routes,
 		Pricing:          domain.Pricing{BPS: int64(cfg.feeBPS), FixedMinor: int64(cfg.feeFixed)},
 		IdempotencyLease: cfg.lease,
 		PaymentBudget:    cfg.budget,
 		InquirySchedule:  cfg.inquiries,
-	}, env.Registry)
+		RiskTimeout:      cfg.riskTimeout,
+		FailClosed:       config.Set("ANTIFRAUD_FAIL_CLOSED_MERCHANTS"),
+		NoFailover:       config.Set("FAILOVER_DISABLED_MERCHANTS"),
+	}, env.Log, env.Registry)
 	recovery := svc.NewRecovery(cfg.recovery, env.Log, env.Registry)
 	api := httpapi.New(svc, env.Log, env.Registry)
 	relay := outbox.NewRelay(pool, producer, cfg.relay, env.Log, env.Registry)
@@ -137,6 +153,7 @@ func initPayments(ctx context.Context, env platform.Env) (platform.Components, e
 		HandlerTimeout: cfg.budget + 10*time.Second,
 	}, renewals.Handler{Payments: svc}.Handle, env.Log, env.Registry)
 	if err != nil {
+		_ = antifraud.Close()
 		producer.Close()
 		pool.Close()
 		return platform.Components{}, err
@@ -151,6 +168,7 @@ func initPayments(ctx context.Context, env platform.Env) (platform.Components, e
 		},
 		Routes: api.Routes,
 		Close: func() {
+			_ = antifraud.Close()
 			producer.Close()
 			pool.Close()
 		},
