@@ -22,6 +22,7 @@ func main() {
 				"merchant-sim": config.String("MERCHANT_SIM_URL", "http://localhost:18091"),
 				"antifraud":    config.String("ANTIFRAUD_URL", "http://localhost:18092"),
 				"trafficgen":   config.String("TRAFFICGEN_URL", "http://localhost:18094"),
+				"vault":        config.String("VAULT_URL", "http://localhost:18095"),
 			})
 			if err != nil {
 				return app.Components{}, err

@@ -186,6 +186,36 @@ func TestRepeatedCheckReturnsTheFirstDecisionWithoutCounting(t *testing.T) {
 	}
 }
 
+func (f fixture) checkCard(t *testing.T, token, fingerprint string, customer *antifraudv1.Customer) *antifraudv1.CheckResponse {
+	t.Helper()
+	resp, err := f.client.Check(t.Context(), &antifraudv1.CheckRequest{
+		PaymentId: uuid.NewString(), MerchantId: "m_test", CardToken: token, CardFingerprint: fingerprint,
+		Customer: customer, Amount: &antifraudv1.Money{Minor: 1000, Currency: "USD"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp
+}
+
+func TestOneCardTokenizedTwiceIsOneCard(t *testing.T) {
+	f := start(t, antifraud.Limits{Window: time.Minute, DeviceCards: 1, IPCards: 100})
+	device := &antifraudv1.Customer{DeviceId: "dev_" + uuid.NewString()}
+	f.checkCard(t, "card_first", "fp_same", device)
+	if r := f.checkCard(t, "card_second", "fp_same", device); r.GetDecision() != antifraudv1.Decision_DECISION_APPROVE {
+		t.Fatalf("second token of the same card counted as a new card: %v", r)
+	}
+	if r := f.checkCard(t, "card_third", "fp_other", device); !declined(r, antifraud.RuleDeviceCardVelocity) {
+		t.Fatalf("a different card: %v", r)
+	}
+	if err := f.store.Block(t.Context(), antifraud.BlocklistEntry{Kind: "card", Value: "fp_blocked"}); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.checkCard(t, "card_fresh_token", "fp_blocked", &antifraudv1.Customer{DeviceId: uuid.NewString()}); !declined(r, antifraud.RuleBlocklist) {
+		t.Fatalf("a blocked card under a new token: %v", r)
+	}
+}
+
 func TestInvalidRequest(t *testing.T) {
 	f := start(t, defaultLimits)
 	_, err := f.client.Check(t.Context(), &antifraudv1.CheckRequest{PaymentId: "nope"})

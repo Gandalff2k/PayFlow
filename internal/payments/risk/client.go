@@ -47,11 +47,12 @@ func (c *Client) Check(ctx context.Context, req app.RiskRequest) (domain.Risk, e
 		initiator = antifraudv1.Initiator_INITIATOR_MERCHANT
 	}
 	resp, err := c.api.Check(ctx, &antifraudv1.CheckRequest{
-		PaymentId:  req.PaymentID.String(),
-		MerchantId: req.MerchantID,
-		Amount:     &antifraudv1.Money{Minor: req.Amount.Minor, Currency: req.Amount.Currency.Code()},
-		CardToken:  req.CardToken,
-		Initiator:  initiator,
+		PaymentId:       req.PaymentID.String(),
+		MerchantId:      req.MerchantID,
+		Amount:          &antifraudv1.Money{Minor: req.Amount.Minor, Currency: req.Amount.Currency.Code()},
+		CardToken:       req.CardToken,
+		CardFingerprint: req.CardFingerprint,
+		Initiator:       initiator,
 		Customer: &antifraudv1.Customer{
 			Email: req.Customer.Email, Ip: req.Customer.IP, DeviceId: req.Customer.DeviceID,
 		},

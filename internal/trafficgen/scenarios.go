@@ -6,6 +6,8 @@ package trafficgen
 import (
 	"fmt"
 	"math/rand/v2"
+
+	"github.com/Gandalff2k/PayFlow/internal/platform/cardnum"
 )
 
 const (
@@ -22,12 +24,24 @@ type Customer struct {
 	DeviceID string `json:"device_id,omitempty"`
 }
 
+// Payment carries the card as the customer types it; the runner tokenizes it with vault, as a
+// checkout page would. SavedCard reuses the token from the customer's first payment.
 type Payment struct {
 	MerchantID  string
 	AmountMinor int64
-	CardToken   string
+	PAN         string
+	SavedCard   bool
 	Customer    Customer
 }
+
+// Simulator outcome codes (bank-sim reads the two digits after the prefix).
+const (
+	outcomeApproved          = "00"
+	outcomeInsufficientFunds = "01"
+	outcomeDoNotHonor        = "02"
+	// Card testing serials start here, so they never meet a legit customer's card.
+	cardTestingSerials = 5_000_000
+)
 
 // Scenario produces the next payment. Next is called from one goroutine at a time.
 type Scenario interface {
@@ -67,11 +81,12 @@ func NewLegit(seed uint64) *Legit {
 		if i < offices*officeSize {
 			ip = fmt.Sprintf("192.0.2.%d", i/officeSize+1)
 		}
-		card := fmt.Sprintf("tok_ok_c%04d_%04x", i, rng.Uint32()&0xffff)
+		serial := int(rng.Uint32()%(cardTestingSerials/legitCustomers))*legitCustomers + i
+		card := cardnum.SimulatorPAN(outcomeApproved, serial)
 		if i%brokeEvery == brokeEvery-1 {
-			// A card of their own, like everyone else: one token shared by 50 people would look
+			// A card of their own, like everyone else: one card shared by 50 people would look
 			// like a stolen card used from 50 devices.
-			card = fmt.Sprintf("tok_insufficient_funds_c%04d", i)
+			card = cardnum.SimulatorPAN(outcomeInsufficientFunds, serial)
 		}
 		people[i] = person{
 			customer: Customer{Email: fmt.Sprintf("customer%04d@example.com", i), IP: ip, DeviceID: fmt.Sprintf("dev_c%04d", i)},
@@ -91,7 +106,7 @@ func (l *Legit) Next() Payment {
 		merchant = MerchantShopNoFailov
 	}
 	l.turn++
-	return Payment{MerchantID: merchant, AmountMinor: 500 + l.rng.Int64N(4500), CardToken: p.card, Customer: p.customer}
+	return Payment{MerchantID: merchant, AmountMinor: 500 + l.rng.Int64N(4500), PAN: p.card, SavedCard: true, Customer: p.customer}
 }
 
 // CardTesting is the classic attack: a stolen list of cards tried in small amounts from one
@@ -119,15 +134,17 @@ func (c *CardTesting) Next() Payment {
 	if c.card == cardsPerBurst {
 		c.burst, c.card = c.burst+1, 0
 	}
-	card := fmt.Sprintf("tok_ct_%d_%d", c.burst, c.card)
+	// Every tested card is new and typed into the checkout, so each is tokenized on its own.
+	serial := cardTestingSerials + (c.burst*cardsPerBurst+c.card)%cardTestingSerials
+	card := cardnum.SimulatorPAN(outcomeDoNotHonor, serial)
 	if c.card%liveEvery == 0 {
-		card = fmt.Sprintf("tok_ok_ct_%d_%d", c.burst, c.card)
+		card = cardnum.SimulatorPAN(outcomeApproved, serial)
 	}
 	c.card++
 	return Payment{
 		MerchantID:  MerchantShop,
 		AmountMinor: 100 + c.rng.Int64N(400),
-		CardToken:   card,
+		PAN:         card,
 		Customer: Customer{
 			Email:    fmt.Sprintf("buyer%d@mailinator.example", c.burst),
 			IP:       fmt.Sprintf("198.51.100.%d", c.burst%250+1),

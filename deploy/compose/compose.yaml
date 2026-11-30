@@ -20,6 +20,8 @@ x-payments: &payments
     ANTIFRAUD_ADDR: dns:///antifraud:9090
     ANTIFRAUD_FAIL_CLOSED_MERCHANTS: m_strict
     FAILOVER_DISABLED_MERCHANTS: m_shop_nofo
+    VAULT_URL: http://vault:8080
+    VAULT_API_KEY: dev-payments-vault-key
   depends_on:
     payments-migrate:
       condition: service_completed_successfully
@@ -30,6 +32,8 @@ x-payments: &payments
     antifraud-1:
       condition: service_started
     antifraud-2:
+      condition: service_started
+    vault:
       condition: service_started
   stop_grace_period: 30s
   restart: unless-stopped
@@ -362,6 +366,40 @@ services:
     ports:
       - "18093:8080"
 
+  vault-migrate:
+    build:
+      <<: *build
+      args:
+        SERVICE: vault
+    image: payflow/vault:dev
+    command: ["migrate"]
+    environment:
+      DATABASE_URL: postgres://payflow:payflow@postgres:5432/vault?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  vault:
+    image: payflow/vault:dev
+    pull_policy: never
+    environment:
+      HTTP_ADDR: ":8080"
+      LOG_LEVEL: info
+      SHUTDOWN_TIMEOUT: 25s
+      DATABASE_URL: postgres://payflow:payflow@postgres:5432/vault?sslmode=disable
+      # Development keys for the local simulator only. Real keys never go in the repository.
+      VAULT_KEYS: dev1:M2u3ESlcuRay8zJsrF0p5c1EncP21huy/bhZCFB9Gqk=
+      VAULT_ACTIVE_KEY: dev1
+      VAULT_FINGERPRINT_KEY: 3p99JsinIjL0WK9cq/GvCZCTtOmsjRMcPOIeiVj6+cY=
+      VAULT_CALLERS: payments:dev-payments-vault-key
+    ports:
+      - "18095:8080"
+    depends_on:
+      vault-migrate:
+        condition: service_completed_successfully
+    stop_grace_period: 30s
+    restart: unless-stopped
+
   trafficgen:
     build:
       <<: *build
@@ -371,11 +409,13 @@ services:
     environment:
       HTTP_ADDR: ":8080"
       PAYMENTS_URLS: http://payments-1:8080,http://payments-2:8080
+      VAULT_URL: http://vault:8080
     ports:
       - "18094:8080"
     depends_on:
       - payments-1
       - payments-2
+      - vault
     restart: unless-stopped
 
   merchant-sim:
@@ -406,6 +446,7 @@ services:
       MERCHANT_SIM_URL: http://merchant-sim:8080
       ANTIFRAUD_URL: http://antifraud-1:8080
       TRAFFICGEN_URL: http://trafficgen:8080
+      VAULT_URL: http://vault:8080
     ports:
       - "18080:8080"
     depends_on:

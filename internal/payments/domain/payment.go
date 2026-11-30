@@ -56,11 +56,19 @@ const (
 
 // Codes set by payments itself rather than by a bank.
 const (
-	CodeBankUnreachable = "bank_unreachable"
-	CodeBankTimeout     = "bank_timeout"
-	CodeFraudSuspected  = "fraud_suspected"
-	CodeRiskUnavailable = "risk_unavailable"
+	CodeBankUnreachable  = "bank_unreachable"
+	CodeBankTimeout      = "bank_timeout"
+	CodeFraudSuspected   = "fraud_suspected"
+	CodeRiskUnavailable  = "risk_unavailable"
+	CodeCardNotFound     = "card_not_found"
+	CodeVaultUnavailable = "vault_unavailable"
 )
+
+// CardSummary is all payments keeps of a card: enough to show it, nothing to charge it.
+type CardSummary struct {
+	Last4 string `json:"last4"`
+	Brand string `json:"brand"`
+}
 
 // Customer holds the signals the merchant sent about the person paying; every field is optional.
 type Customer struct {
@@ -119,10 +127,12 @@ type Refund struct {
 
 // Payment is rebuilt from its events; Version is the number of events applied.
 type Payment struct {
-	ID          uuid.UUID
-	MerchantID  string
-	Amount      money.Amount
-	CardToken   string
+	ID         uuid.UUID
+	MerchantID string
+	Amount     money.Amount
+	CardToken  string
+	// Card is zero for payments created before vault and for tokens vault did not resolve.
+	Card        CardSummary
 	Description string
 	Customer    Customer
 	Initiator   Initiator

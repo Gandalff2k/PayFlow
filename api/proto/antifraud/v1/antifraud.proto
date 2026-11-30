@@ -19,6 +19,9 @@ message CheckRequest {
   string card_token = 4;
   Initiator initiator = 5;
   Customer customer = 6;
+  // Vault's fingerprint of the card: one card tokenized twice has one fingerprint and two tokens.
+  // Card rules use it; without it they fall back to card_token.
+  string card_fingerprint = 7;
 }
 
 message Money {

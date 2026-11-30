@@ -21,12 +21,16 @@ type Create struct {
 	MerchantID  string
 	Amount      money.Amount
 	CardToken   string
+	Card        CardSummary
 	Description string
 	Customer    Customer
 	// Bank is the first bank to try; unused when Risk declines.
 	Bank      string
 	Initiator Initiator
-	Risk      Risk
+	// CardDecline is set when vault did not resolve the token (card_not_found, vault_unavailable);
+	// Risk is then unused, because antifraud was never asked.
+	CardDecline string
+	Risk        Risk
 	// Renewals only.
 	SubscriptionID *uuid.UUID
 	RenewalID      *uuid.UUID
@@ -152,11 +156,15 @@ func decideCreate(p Payment, c Create) ([]Event, error) {
 		MerchantID:     c.MerchantID,
 		Amount:         c.Amount,
 		CardToken:      c.CardToken,
+		Card:           c.Card,
 		Description:    c.Description,
 		Customer:       c.Customer,
 		Initiator:      c.Initiator,
 		SubscriptionID: c.SubscriptionID,
 		RenewalID:      c.RenewalID,
+	}
+	if c.CardDecline != "" {
+		return []Event{created, PaymentDeclined{Decline: Decline{Category: CategorizeDecline(c.CardDecline), Code: c.CardDecline}}}, nil
 	}
 	assessed := RiskAssessed{Risk: c.Risk}
 	switch c.Risk.Decision {
@@ -261,7 +269,8 @@ func requireAttempt(p Payment, cmd Command, id uuid.UUID, allowed ...AttemptStat
 
 func CategorizeDecline(code string) DeclineCategory {
 	switch code {
-	case "insufficient_funds", "do_not_honor", "processing_error", CodeBankUnreachable, CodeBankTimeout, CodeRiskUnavailable:
+	case "insufficient_funds", "do_not_honor", "processing_error", CodeBankUnreachable, CodeBankTimeout, CodeRiskUnavailable,
+		CodeVaultUnavailable:
 		return DeclineSoft
 	default:
 		return DeclineHard
@@ -290,6 +299,7 @@ func Apply(p Payment, e Event) Payment {
 		p.MerchantID = ev.MerchantID
 		p.Amount = ev.Amount
 		p.CardToken = ev.CardToken
+		p.Card = ev.Card
 		p.Description = ev.Description
 		p.Customer = ev.Customer
 		p.Initiator = ev.Initiator

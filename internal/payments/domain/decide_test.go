@@ -208,6 +208,33 @@ func TestRiskDecisionsAtCreate(t *testing.T) {
 	}
 }
 
+func TestCardDeclinesAtCreate(t *testing.T) {
+	for code, category := range map[string]DeclineCategory{CodeCardNotFound: DeclineHard, CodeVaultUnavailable: DeclineSoft} {
+		events, err := Decide(Payment{}, Create{
+			PaymentID: uuid.New(), AttemptID: uuid.New(), MerchantID: "m_1", Amount: money.New(100, money.USD),
+			CardToken: "card_unknown", Bank: "bank_a", CardDecline: code,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := Rebuild(events)
+		if len(events) != 2 || p.Status != StatusDeclined || len(p.Attempts) != 0 || p.Risk != nil ||
+			p.Decline.Code != code || p.Decline.Category != category || p.Decline.Bank != "" {
+			t.Fatalf("%s: %+v", code, p)
+		}
+	}
+}
+
+func TestCardSummaryIsKept(t *testing.T) {
+	p := mustDecide(t, Payment{}, Create{
+		PaymentID: uuid.New(), AttemptID: uuid.New(), MerchantID: "m_1", Amount: money.New(100, money.USD),
+		CardToken: "card_a", Card: CardSummary{Last4: "4242", Brand: "visa"}, Bank: "bank_a", Risk: Risk{Decision: RiskApprove},
+	})
+	if p.Card != (CardSummary{Last4: "4242", Brand: "visa"}) {
+		t.Fatalf("card = %+v", p.Card)
+	}
+}
+
 func TestStreamWithoutRiskRebuilds(t *testing.T) {
 	id := uuid.New()
 	p := Rebuild([]Event{
@@ -292,7 +319,7 @@ func TestEncodeDecodeRoundTrip(t *testing.T) {
 		InquiryInconclusive{AttemptID: uuid.New(), Number: 2, Result: "pending"},
 		RiskAssessed{Risk: Risk{Decision: RiskDecline, Rules: []string{"blocklist"}}},
 		PaymentCreated{PaymentID: uuid.New(), MerchantID: "m", Amount: money.New(1, money.USD), CardToken: "t",
-			Customer: Customer{Email: "a@b.c", IP: "1.2.3.4", DeviceID: "d"}},
+			Card: CardSummary{Last4: "4242", Brand: "visa"}, Customer: Customer{Email: "a@b.c", IP: "1.2.3.4", DeviceID: "d"}},
 		ReversalStarted{AttemptID: uuid.New()},
 		AttemptReversed{AttemptID: uuid.New()},
 	}
@@ -342,10 +369,11 @@ func TestInvariantsProperty(t *testing.T) {
 			{Decision: RiskDecline, Rules: []string{"device_card_velocity"}},
 			{Decision: RiskDecline, Unavailable: true},
 		}).Draw(t, "risk")
+		cardDecline := rapid.SampledFrom([]string{"", "", CodeCardNotFound, CodeVaultUnavailable}).Draw(t, "card_decline")
 		apply(Create{PaymentID: uuid.New(), AttemptID: uuid.New(), MerchantID: "m",
-			Amount: money.New(total, money.USD), CardToken: "tok", Bank: "bank_a", Risk: risk})
-		if risk.Decision == RiskDecline && (p.Status != StatusDeclined || len(p.Attempts) != 0) {
-			t.Fatalf("risk decline must end the payment before any attempt: %+v", p)
+			Amount: money.New(total, money.USD), CardToken: "tok", Bank: "bank_a", Risk: risk, CardDecline: cardDecline})
+		if (risk.Decision == RiskDecline || cardDecline != "") && (p.Status != StatusDeclined || len(p.Attempts) != 0) {
+			t.Fatalf("a decline at create must end the payment before any attempt: %+v", p)
 		}
 
 		steps := rapid.IntRange(0, 40).Draw(t, "steps")

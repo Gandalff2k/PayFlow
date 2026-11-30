@@ -18,6 +18,7 @@ import (
 
 type Config struct {
 	PaymentsURLs []string
+	VaultURL     string
 	MaxInFlight  int
 	Timeout      time.Duration
 }
@@ -39,6 +40,10 @@ type Runner struct {
 	ctx       context.Context
 	scenarios map[string]*running
 	wg        sync.WaitGroup
+
+	savedMu sync.Mutex
+	// saved holds each returning customer's token by card, like a merchant's saved card.
+	saved map[string]string
 }
 
 type running struct {
@@ -52,6 +57,7 @@ func NewRunner(cfg Config, scenarios []Scenario, log *slog.Logger, reg prometheu
 		cfg: cfg, log: log, client: &http.Client{Timeout: cfg.Timeout},
 		inFlight:  make(chan struct{}, cfg.MaxInFlight),
 		scenarios: map[string]*running{},
+		saved:     map[string]string{},
 		payments: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "trafficgen_payments_total", Help: "Payments sent, by scenario, merchant, ground-truth label and outcome.",
 		}, []string{"scenario", "merchant", "label", "outcome"}),
@@ -163,9 +169,14 @@ const (
 )
 
 func (r *Runner) send(ctx context.Context, p Payment) string {
+	token, err := r.token(ctx, p)
+	if err != nil {
+		r.log.WarnContext(ctx, "tokenize failed", slog.Any("error", err))
+		return OutcomeError
+	}
 	body, err := json.Marshal(map[string]any{
 		"amount":     map[string]any{"minor": p.AmountMinor, "currency": "USD"},
-		"card_token": p.CardToken,
+		"card_token": token,
 		"customer":   p.Customer,
 	})
 	if err != nil {
@@ -195,6 +206,52 @@ func (r *Runner) send(ctx context.Context, p Payment) string {
 		return OutcomeError
 	}
 	return Classify(out.Status, out.Decline != nil && out.Decline.Code == "fraud_suspected")
+}
+
+func (r *Runner) token(ctx context.Context, p Payment) (string, error) {
+	if p.SavedCard {
+		r.savedMu.Lock()
+		token, ok := r.saved[p.PAN]
+		r.savedMu.Unlock()
+		if ok {
+			return token, nil
+		}
+	}
+	token, err := r.tokenize(ctx, p.PAN)
+	if err != nil {
+		return "", err
+	}
+	if p.SavedCard {
+		r.savedMu.Lock()
+		r.saved[p.PAN] = token
+		r.savedMu.Unlock()
+	}
+	return token, nil
+}
+
+// tokenize never puts the PAN into an error.
+func (r *Runner) tokenize(ctx context.Context, pan string) (string, error) {
+	body, err := json.Marshal(map[string]any{"pan": pan, "exp_month": 12, "exp_year": time.Now().Year() + 3})
+	if err != nil {
+		return "", fmt.Errorf("encode card: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.cfg.VaultURL+"/v1/cards", bytes.NewReader(body))
+	if err != nil {
+		return "", fmt.Errorf("tokenize request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := r.client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("tokenize: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var out struct {
+		Token string `json:"token"`
+	}
+	if resp.StatusCode != http.StatusCreated || json.NewDecoder(resp.Body).Decode(&out) != nil || out.Token == "" {
+		return "", fmt.Errorf("tokenize: vault returned %d", resp.StatusCode)
+	}
+	return out.Token, nil
 }
 
 func Classify(status string, fraudDecline bool) string {

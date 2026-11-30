@@ -715,6 +715,149 @@
     },
     {
       "type": "row",
+      "title": "Vault",
+      "id": 24,
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 41
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Tokenize and detokenize by result",
+      "id": 25,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 42
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (result) (rate(vault_tokenize_total[2m]))",
+          "legendFormat": "tokenize {{result}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (caller, result) (rate(vault_detokenize_total[2m]))",
+          "legendFormat": "detokenize {{caller}} {{result}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      },
+      "description": "Detokenize is allowed only with a caller key; unauthorized should stay at zero."
+    },
+    {
+      "type": "timeseries",
+      "title": "Detokenize latency (server and payments client)",
+      "id": 26,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 42
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(vault_detokenize_duration_seconds_bucket[2m])))",
+          "legendFormat": "server p99",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(payments_vault_call_duration_seconds_bucket[2m])))",
+          "legendFormat": "client p99",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      },
+      "description": "Budget: 200 ms at the client (VAULT_TIMEOUT)."
+    },
+    {
+      "type": "timeseries",
+      "title": "Payments' vault calls by result",
+      "id": 27,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 42
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (result) (rate(payments_vault_calls_total[2m]))",
+          "legendFormat": "{{result}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      },
+      "description": "not_found declines the payment card_not_found. unavailable (no answer in time), rejected (payments' VAULT_API_KEY is not in VAULT_CALLERS) and error (vault 5xx, e.g. a row under a key dropped from VAULT_KEYS) all decline it vault_unavailable. canceled: the caller went away, nothing declined."
+    },
+    {
+      "type": "row",
       "title": "Async",
       "id": 20,
       "collapsed": false,
@@ -722,7 +865,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 41
+        "y": 50
       }
     },
     {
@@ -737,7 +880,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 42
+        "y": 51
       },
       "targets": [
         {
@@ -775,7 +918,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 42
+        "y": 51
       },
       "targets": [
         {
@@ -822,7 +965,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 42
+        "y": 51
       },
       "targets": [
         {

@@ -1,9 +1,21 @@
 package trafficgen
 
 import (
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/Gandalff2k/PayFlow/internal/platform/cardnum"
 )
 
 func TestLegitPoolIsStableForASeed(t *testing.T) {
@@ -35,7 +47,10 @@ func TestLegitPoolIsStableForASeed(t *testing.T) {
 			t.Fatalf("card %s shared by two customers", p.card)
 		}
 		cards[p.card] = true
-		if strings.HasPrefix(p.card, "tok_insufficient_funds_") {
+		if !cardnum.Valid(p.card) || !strings.HasPrefix(p.card, cardnum.SimulatorPrefix) {
+			t.Fatalf("card %s is not a simulator card", p.card)
+		}
+		if strings.HasPrefix(p.card, cardnum.SimulatorPrefix+outcomeInsufficientFunds) {
 			broke++
 		}
 	}
@@ -49,7 +64,10 @@ func TestCardTestingBursts(t *testing.T) {
 	cards, devices := map[string]bool{}, map[string]int{}
 	for range 2 * cardsPerBurst {
 		p := c.Next()
-		cards[p.CardToken] = true
+		if p.SavedCard || !cardnum.Valid(p.PAN) {
+			t.Fatalf("card testing payment %+v", p)
+		}
+		cards[p.PAN] = true
 		devices[p.Customer.DeviceID]++
 	}
 	if len(cards) != 2*cardsPerBurst {
@@ -72,5 +90,41 @@ func TestClassify(t *testing.T) {
 		if got != want {
 			t.Fatalf("got %s, want %s", got, want)
 		}
+	}
+}
+
+func TestRunnerTokenizesSavedCardsOnce(t *testing.T) {
+	var tokenized atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/cards", func(w http.ResponseWriter, _ *http.Request) {
+		n := tokenized.Add(1)
+		w.WriteHeader(http.StatusCreated)
+		_, _ = fmt.Fprintf(w, `{"token":"card_%d"}`, n)
+	})
+	var tokens []string
+	var mu sync.Mutex
+	mux.HandleFunc("POST /v1/payments", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			CardToken string `json:"card_token"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		tokens = append(tokens, body.CardToken)
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"status":"captured"}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	r := NewRunner(Config{PaymentsURLs: []string{srv.URL}, VaultURL: srv.URL, MaxInFlight: 1, Timeout: time.Second},
+		nil, slog.New(slog.DiscardHandler), prometheus.NewRegistry())
+	saved := Payment{MerchantID: MerchantShop, AmountMinor: 100, PAN: cardnum.SimulatorPAN("00", 1), SavedCard: true}
+	typed := Payment{MerchantID: MerchantShop, AmountMinor: 100, PAN: cardnum.SimulatorPAN("00", 2)}
+	for _, p := range []Payment{saved, saved, typed, typed} {
+		if got := r.send(t.Context(), p); got != OutcomeCaptured {
+			t.Fatalf("outcome %s", got)
+		}
+	}
+	if want := []string{"card_1", "card_1", "card_2", "card_3"}; !reflect.DeepEqual(tokens, want) {
+		t.Fatalf("tokens %v, want %v", tokens, want)
 	}
 }

@@ -8,7 +8,7 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// countCards keeps, per signal key, a sorted set of card tokens scored by when each was last
+// countCards keeps, per signal key, a sorted set of cards (fingerprints) scored by when each was last
 // seen: drop cards older than the window, add this one, read how many distinct cards are left,
 // and let the key expire once the signal goes quiet. One script, so one round trip and no two
 // checks of one device can both read the count before either adds its card.

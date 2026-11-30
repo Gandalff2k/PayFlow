@@ -18,6 +18,7 @@ type PaymentCreated struct {
 	MerchantID  string       `json:"merchant_id"`
 	Amount      money.Amount `json:"amount"`
 	CardToken   string       `json:"card_token"`
+	Card        CardSummary  `json:"card,omitzero"`
 	Description string       `json:"description,omitempty"`
 	Customer    Customer     `json:"customer,omitzero"`
 	// Absent in stage 1 events, which were all customer-initiated.

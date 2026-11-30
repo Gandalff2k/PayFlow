@@ -46,14 +46,14 @@ func (s *Service) Check(ctx context.Context, req Request) (Record, error) {
 	if err != nil {
 		return Record{}, err
 	}
-	deviceCards, ipCards, err := s.velocity.Count(ctx, start, req.CardToken, req.DeviceID, req.IP)
+	deviceCards, ipCards, err := s.velocity.Count(ctx, start, req.Card(), req.DeviceID, req.IP)
 	if err != nil {
 		return Record{}, err
 	}
 	decision, rules := Evaluate(Facts{Blocklisted: blocked, DeviceCards: deviceCards, IPCards: ipCards}, s.limits)
 	saved, err := s.store.SaveDecision(ctx, Record{
 		PaymentID: req.PaymentID, MerchantID: req.MerchantID, Decision: decision, Rules: append([]string{}, rules...),
-		CardToken: req.CardToken, DeviceID: req.DeviceID, IP: req.IP, Email: req.Email,
+		CardToken: req.CardToken, CardFingerprint: req.CardFingerprint, DeviceID: req.DeviceID, IP: req.IP, Email: req.Email,
 		DeviceCards: deviceCards, IPCards: ipCards, Amount: req.Amount,
 		LatencyUS: int(time.Since(start).Microseconds()),
 	})

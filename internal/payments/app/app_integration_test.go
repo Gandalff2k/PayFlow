@@ -25,6 +25,8 @@ import (
 	"github.com/Gandalff2k/PayFlow/internal/contracts"
 	"github.com/Gandalff2k/PayFlow/internal/payments/app"
 	"github.com/Gandalff2k/PayFlow/internal/payments/bank"
+	"github.com/Gandalff2k/PayFlow/internal/payments/card"
+	"github.com/Gandalff2k/PayFlow/internal/payments/card/cardtest"
 	"github.com/Gandalff2k/PayFlow/internal/payments/domain"
 	"github.com/Gandalff2k/PayFlow/internal/platform/money"
 	"github.com/Gandalff2k/PayFlow/internal/platform/testinfra"
@@ -50,6 +52,9 @@ type env struct {
 	banks   map[string]app.Bank
 	clients map[string]*bank.Client
 	routes  bank.Routes
+	cards   card.Resolver
+	// reg, when set, receives the service's metrics so a test can read them.
+	reg *prometheus.Registry
 }
 
 const (
@@ -74,7 +79,7 @@ func setup(t *testing.T, latency time.Duration) env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := env{pool: pool, bankURL: srv.URL, banks: map[string]app.Bank{}, routes: routes,
+	e := env{pool: pool, bankURL: srv.URL, banks: map[string]app.Bank{}, routes: routes, cards: &cardtest.Vault{},
 		clients: bank.NewClients(endpoints, bankTimeout, prometheus.NewRegistry())}
 	for name, c := range e.clients {
 		e.banks[name] = c
@@ -101,7 +106,14 @@ func (e env) serviceWith(banks map[string]app.Bank, risk app.RiskChecker, cfg ap
 	if cfg.RiskTimeout == 0 {
 		cfg.RiskTimeout = 50 * time.Millisecond
 	}
-	return app.NewService(e.pool, banks, risk, cfg, slog.New(slog.DiscardHandler), prometheus.NewRegistry())
+	if cfg.VaultTimeout == 0 {
+		cfg.VaultTimeout = 200 * time.Millisecond
+	}
+	reg := e.reg
+	if reg == nil {
+		reg = prometheus.NewRegistry()
+	}
+	return app.NewService(e.pool, banks, risk, e.cards, cfg, slog.New(slog.DiscardHandler), reg)
 }
 
 type riskFunc func(context.Context, app.RiskRequest) (domain.Risk, error)
@@ -137,9 +149,10 @@ func startRecovery(t *testing.T, svc *app.Service, lease time.Duration) {
 	})
 }
 
+// script and cardCharges take the token and find the card bank-sim sees through the fake vault.
 func (e env) script(t *testing.T, token string, outcomes ...string) {
 	t.Helper()
-	e.testCall(t, http.MethodPut, "/v1/test/cards/"+token+"/script", map[string]any{"outcomes": outcomes}, nil)
+	e.testCall(t, http.MethodPut, "/v1/test/cards/script", map[string]any{"pan": cardtest.PANFor(token), "outcomes": outcomes}, nil)
 }
 
 func (e env) setMode(t *testing.T, bankName, mode string) {
@@ -150,7 +163,7 @@ func (e env) setMode(t *testing.T, bankName, mode string) {
 func (e env) cardCharges(t *testing.T, token string) []banksim.CardCharge {
 	t.Helper()
 	var out []banksim.CardCharge
-	e.testCall(t, http.MethodGet, "/v1/test/cards/"+token+"/charges", nil, &out)
+	e.testCall(t, http.MethodPost, "/v1/test/cards/charges", map[string]string{"pan": cardtest.PANFor(token)}, &out)
 	return out
 }
 
@@ -386,8 +399,8 @@ type crashingBank struct{ *bank.Client }
 
 var errCrash = errors.New("process died")
 
-func (c crashingBank) Charge(ctx context.Context, attemptID uuid.UUID, token string, amount money.Amount) (bank.ChargeResult, error) {
-	if _, err := c.Client.Charge(ctx, attemptID, token, amount); err != nil {
+func (c crashingBank) Charge(ctx context.Context, attemptID uuid.UUID, cd card.Card, amount money.Amount) (bank.ChargeResult, error) {
+	if _, err := c.Client.Charge(ctx, attemptID, cd, amount); err != nil {
 		return bank.ChargeResult{}, err
 	}
 	return bank.ChargeResult{}, errCrash

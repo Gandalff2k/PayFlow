@@ -36,7 +36,7 @@ func (g *GRPCServer) Check(ctx context.Context, in *antifraudv1.CheckRequest) (*
 	c := in.GetCustomer()
 	r, err := g.svc.Check(ctx, Request{
 		PaymentID: paymentID, MerchantID: in.GetMerchantId(), Amount: money.New(in.GetAmount().GetMinor(), currency),
-		CardToken: in.GetCardToken(), Email: c.GetEmail(), IP: c.GetIp(), DeviceID: c.GetDeviceId(),
+		CardToken: in.GetCardToken(), CardFingerprint: in.GetCardFingerprint(), Email: c.GetEmail(), IP: c.GetIp(), DeviceID: c.GetDeviceId(),
 	})
 	if err != nil {
 		if ctx.Err() != nil {

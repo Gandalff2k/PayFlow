@@ -58,18 +58,22 @@
     <div class="row">
       <div><label>Amount (minor units)</label><input id="amount" type="number" min="1" value="1099"></div>
       <div><label>Currency</label><select id="currency"><option>USD</option><option>EUR</option><option>GBP</option><option>UAH</option><option>JPY</option><option>KWD</option></select></div>
-      <div><label>Card token</label>
-        <select id="token">
-          <option value="tok_ok">tok_ok — approved</option>
-          <option value="tok_insufficient_funds">tok_insufficient_funds — soft decline</option>
-          <option value="tok_do_not_honor">tok_do_not_honor — soft decline</option>
-          <option value="tok_stolen">tok_stolen — hard decline</option>
-          <option value="tok_slow">tok_slow — bank times out (202)</option>
+      <div><label>Test card</label>
+        <select id="card">
+          <option value="4242424242424242">4242 4242 4242 4242 — approved</option>
+          <option value="4000000000009995">4000 0000 0000 9995 — insufficient funds (soft)</option>
+          <option value="4000000000000002">4000 0000 0000 0002 — do not honor (soft)</option>
+          <option value="4000000000009979">4000 0000 0000 9979 — stolen card (hard)</option>
+          <option value="sim:04">simulator card — bank times out (202)</option>
+          <option value="sim:00">simulator card — a new approving card each time</option>
           <option value="script:do_not_honor,approved">scripted: bank_a declines, bank_b approves (failover)</option>
           <option value="script:slow,approved">scripted: approves after the timeout (inquiry captures it)</option>
           <option value="script:lost,approved">scripted: lost, the bank never receives it (reversal)</option>
+          <option value="typed">the card number typed on the right</option>
         </select></div>
+      <div><label>Card number (test cards only)</label><input id="card-typed" placeholder="4242424242424242" autocomplete="off"></div>
     </div>
+    <p class="muted">The card goes to vault first; payments gets only the token. Simulator cards start with 999999.</p>
     <div class="row">
       <div><label>Customer email</label><input id="cust-email" value="jane@example.com"></div>
       <div><label>Customer IP</label><input id="cust-ip" value="203.0.113.7"></div>
@@ -117,12 +121,13 @@
         <div><label>Value</label><input id="bl-value"></div>
         <div><label>Reason</label><input id="bl-reason" value="manual"></div>
       </div>
+      <p class="muted">A card is blocked by its fingerprint (from the decisions below), so every token of that card is blocked.</p>
       <button class="primary" id="bl-add">Block</button>
       <table><thead><tr><th>Kind</th><th>Value</th><th>Reason</th><th></th></tr></thead><tbody id="blocklist"></tbody></table>
     </div>
     <div class="card">
       <h3>Latest decisions for this merchant</h3>
-      <div class="table-wrap"><table><thead><tr><th>Time</th><th>Decision</th><th>Rules</th><th>Card</th><th>Device</th><th>IP</th><th>Cards (device / ip)</th><th>Latency</th><th>Payment</th></tr></thead>
+      <div class="table-wrap"><table><thead><tr><th>Time</th><th>Decision</th><th>Rules</th><th>Card fingerprint</th><th>Device</th><th>IP</th><th>Cards (device / ip)</th><th>Latency</th><th>Payment</th></tr></thead>
       <tbody id="decisions"></tbody></table></div>
     </div>
   </section>
@@ -156,10 +161,10 @@
         <div><label>Customer</label><input id="sub-customer" value="cus_42"></div>
         <div><label>Card</label>
           <select id="sub-card">
-            <option value="script">scripted: ok → insufficient funds → ok (retry demo)</option>
-            <option value="tok_ok">tok_ok — always approved</option>
-            <option value="tok_insufficient_funds">tok_insufficient_funds — soft declines</option>
-            <option value="tok_stolen">tok_stolen — hard decline</option>
+            <option value="script:approved,insufficient_funds,approved">scripted: ok → insufficient funds → ok (retry demo)</option>
+            <option value="4242424242424242">4242 4242 4242 4242 — always approved</option>
+            <option value="4000000000009995">4000 0000 0000 9995 — soft declines</option>
+            <option value="4000000000009979">4000 0000 0000 9979 — hard decline</option>
           </select></div>
       </div>
       <button class="primary" id="create-sub">Subscribe</button>
@@ -212,6 +217,7 @@ let current = null, lastCreate = null, timer = null;
 // A click while the previous submit is still in flight reuses its key, so a double click is a replay.
 const inFlight = {};
 const submitKey = (form) => inFlight[form] ??= crypto.randomUUID();
+const tokenForKey = {};
 
 async function api(path, opts = {}) {
   const res = await fetch(path, { ...opts, headers: { "Content-Type": "application/json", "X-Merchant-Id": merchant(), ...(opts.headers || {}) } });
@@ -235,23 +241,52 @@ function show(tab) {
 for (const b of document.querySelectorAll("nav button")) b.onclick = () => show(b.dataset.tab);
 $("merchant").onchange = () => show("list");
 
-// A scripted preset gets a fresh token each time, so its script starts from the first step.
+function luhnComplete(digits) {
+  let sum = 0;
+  for (let i = 0; i < digits.length; i++) {
+    let d = Number(digits[digits.length - 1 - i]);
+    if (i % 2 === 0) { d *= 2; if (d > 9) d -= 9; }
+    sum += d;
+  }
+  return digits + String((10 - sum % 10) % 10);
+}
+// A simulator card: 999999, two outcome digits bank-sim reads, a random serial, the check digit.
+const simulatorPAN = (outcome) =>
+  luhnComplete("999999" + outcome + String(crypto.getRandomValues(new Uint32Array(1))[0] % 1e7).padStart(7, "0"));
+
+// The card goes to vault the way a checkout page would send it; only the token leaves this
+// function. A scripted preset gets a fresh card each time, so its script starts from the first step.
 async function cardToken(choice) {
-  if (!choice.startsWith("script:")) return choice;
-  const token = "tok_script_" + crypto.randomUUID().slice(0, 8);
-  await api(`/api/bank-sim/v1/test/cards/${token}/script`, { method: "PUT",
-    body: JSON.stringify({ outcomes: choice.slice("script:".length).split(",") }) });
-  return token;
+  let pan = choice;
+  if (choice === "typed") pan = $("card-typed").value.replace(/\s+/g, "");
+  if (choice.startsWith("sim:")) pan = simulatorPAN(choice.slice("sim:".length));
+  if (choice.startsWith("script:")) {
+    pan = simulatorPAN("00");
+    await api("/api/bank-sim/v1/test/cards/script", { method: "PUT",
+      body: JSON.stringify({ pan, outcomes: choice.slice("script:".length).split(",") }) });
+  }
+  const year = new Date().getFullYear() + 3;
+  const res = await api("/api/vault/v1/cards", { method: "POST", body: JSON.stringify({ pan, exp_month: 12, exp_year: year }) });
+  if (res.status !== 201) throw new Error("vault: " + res.status + " " + JSON.stringify(res.body));
+  return res.body.token;
 }
 
 async function create(key) {
+  // A retry of an unanswered submit keeps its key, so it must keep its token too, or payments
+  // would see a different body under the same key.
+  let token = tokenForKey[key];
+  try { token ??= tokenForKey[key] = await cardToken($("card").value); } catch (e) {
+    $("create-result").classList.remove("hidden");
+    $("create-result").textContent = String(e.message);
+    return;
+  }
   const body = { amount: { minor: Number($("amount").value), currency: $("currency").value },
-                 card_token: await cardToken($("token").value), description: $("description").value,
+                 card_token: token, description: $("description").value,
                  customer: { email: $("cust-email").value, ip: $("cust-ip").value, device_id: $("cust-device").value } };
   lastCreate = { key, body: JSON.stringify(body) };
   $("replay").disabled = false;
   const res = await api("/api/payments/v1/payments", { method: "POST", body: lastCreate.body, headers: { "Idempotency-Key": key } });
-  if (inFlight.pay === key) delete inFlight.pay;
+  if (inFlight.pay === key) { delete inFlight.pay; delete tokenForKey[key]; }
   $("create-result").classList.remove("hidden");
   $("create-result").textContent = res.status + "\n" + JSON.stringify(res.body, null, 2);
 }
@@ -283,6 +318,7 @@ async function loadDetail(id) {
     <h2 class="s-${esc(p.status)}">${esc(p.status)} · ${esc(fmt(p.amount))}</h2>
     <p class="mono">${esc(p.id)}</p>
     <p>Fee ${esc(fmt(p.fee))} · Refunded ${esc(fmt(p.refunded))}${p.decline ? " · Decline " + esc(p.decline.category + "/" + p.decline.code) : ""}</p>
+    <p>Card: ${p.card ? esc(p.card.brand + " ••••" + p.card.last4) : "—"}</p>
     <p>Risk: ${p.risk ? esc(p.risk.decision + (p.risk.rules ? " (" + p.risk.rules.join(", ") + ")" : "") + (p.risk.unavailable ? " — antifraud did not answer, merchant policy applied" : "")) : "—"}</p>
     <table><tr><th>Attempt</th><th>Bank</th><th>Status</th><th>Decline</th><th>Inquiries</th></tr>${p.attempts.map((a) =>
       `<tr><td class="mono">${esc(a.id)}</td><td>${esc(a.bank)}</td><td class="s-${a.status === "approved" ? "captured" : a.status === "declined" || a.status === "reversed" ? "declined" : "pending"}">${esc(a.status)}</td>
@@ -338,7 +374,7 @@ async function loadFraud() {
     $("decisions").innerHTML = d.body.decisions.map((x) => `
       <tr><td>${esc(new Date(x.created_at).toLocaleTimeString())}</td>
       <td class="s-${x.decision === "approve" ? "captured" : "declined"}">${esc(x.decision)}</td>
-      <td>${esc(x.rules.join(", "))}</td><td class="mono">${esc(x.card_token)}</td><td class="mono">${esc(x.device_id || "")}</td>
+      <td>${esc(x.rules.join(", "))}</td><td class="mono" title="${esc(x.card_token)}">${esc(x.card_fingerprint || x.card_token)}</td><td class="mono">${esc(x.device_id || "")}</td>
       <td class="mono">${esc(x.ip || "")}</td><td>${esc(x.device_cards)} / ${esc(x.ip_cards)}</td>
       <td>${esc((x.latency_us / 1000).toFixed(1))} ms</td><td class="mono">${esc(x.payment_id)}</td></tr>`).join("");
   }
@@ -387,12 +423,7 @@ async function loadPlans() {
 }
 
 $("create-sub").onclick = async () => {
-  let token = $("sub-card").value;
-  if (token === "script") {
-    token = "tok_script_" + crypto.randomUUID().slice(0, 8);
-    await api(`/api/bank-sim/v1/test/cards/${token}/script`, { method: "PUT",
-      body: JSON.stringify({ outcomes: ["approved", "insufficient_funds", "approved"] }) });
-  }
+  const token = await cardToken($("sub-card").value);
   const body = { plan_id: $("sub-plan").value, customer_ref: $("sub-customer").value, card_token: token };
   const res = await api("/api/billing/v1/subscriptions", { method: "POST", body: JSON.stringify(body), headers: { "Idempotency-Key": crypto.randomUUID() } });
   $("sub-result").classList.remove("hidden");

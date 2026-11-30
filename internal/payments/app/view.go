@@ -60,7 +60,9 @@ type PaymentJSON struct {
 	Decline     *domain.Decline `json:"decline"`
 	Description string          `json:"description,omitempty"`
 	Customer    domain.Customer `json:"customer,omitzero"`
-	Initiator   string          `json:"initiator"`
+	// Absent for payments created before vault and for tokens vault did not resolve.
+	Card      domain.CardSummary `json:"card,omitzero"`
+	Initiator string             `json:"initiator"`
 	// Absent for payments created before antifraud existed.
 	Risk *domain.Risk `json:"risk,omitempty"`
 	// Renewals only.
@@ -103,7 +105,7 @@ func (s snapshot) paymentJSON() PaymentJSON {
 	p := s.payment
 	out := PaymentJSON{
 		ID: p.ID, MerchantID: p.MerchantID, Status: p.Status, Amount: p.Amount,
-		Refunded: p.Refunded, Decline: p.Decline, Description: p.Description, Customer: p.Customer, Risk: p.Risk,
+		Refunded: p.Refunded, Decline: p.Decline, Description: p.Description, Customer: p.Customer, Card: p.Card, Risk: p.Risk,
 		Initiator: string(p.Initiator), SubscriptionID: optionalID(p.SubscriptionID), RenewalID: optionalID(p.RenewalID),
 		Attempts: []AttemptJSON{}, Refunds: []RefundJSON{}, CreatedAt: s.createdAt, UpdatedAt: s.updatedAt,
 	}

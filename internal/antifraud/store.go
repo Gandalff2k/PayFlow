@@ -26,28 +26,41 @@ type Request struct {
 	MerchantID string
 	Amount     money.Amount
 	CardToken  string
-	Email      string
-	IP         string
-	DeviceID   string
+	// CardFingerprint is vault's; empty from a payments version that does not send it.
+	CardFingerprint string
+	Email           string
+	IP              string
+	DeviceID        string
+}
+
+// Card is what card rules count and match: the fingerprint, so that one card tokenized twice is
+// one card, or the token when no fingerprint came.
+func (r Request) Card() string {
+	if r.CardFingerprint != "" {
+		return r.CardFingerprint
+	}
+	return r.CardToken
 }
 
 type Record struct {
-	PaymentID   uuid.UUID    `json:"payment_id"`
-	MerchantID  string       `json:"merchant_id"`
-	Decision    Decision     `json:"decision"`
-	Rules       []string     `json:"rules"`
-	CardToken   string       `json:"card_token"`
-	DeviceID    string       `json:"device_id,omitempty"`
-	IP          string       `json:"ip,omitempty"`
-	Email       string       `json:"email,omitempty"`
-	DeviceCards int          `json:"device_cards"`
-	IPCards     int          `json:"ip_cards"`
-	Amount      money.Amount `json:"amount"`
-	LatencyUS   int          `json:"latency_us"`
-	CreatedAt   time.Time    `json:"created_at"`
+	PaymentID       uuid.UUID    `json:"payment_id"`
+	MerchantID      string       `json:"merchant_id"`
+	Decision        Decision     `json:"decision"`
+	Rules           []string     `json:"rules"`
+	CardToken       string       `json:"card_token"`
+	CardFingerprint string       `json:"card_fingerprint,omitempty"`
+	DeviceID        string       `json:"device_id,omitempty"`
+	IP              string       `json:"ip,omitempty"`
+	Email           string       `json:"email,omitempty"`
+	DeviceCards     int          `json:"device_cards"`
+	IPCards         int          `json:"ip_cards"`
+	Amount          money.Amount `json:"amount"`
+	LatencyUS       int          `json:"latency_us"`
+	CreatedAt       time.Time    `json:"created_at"`
 }
 
-const recordColumns = `payment_id, merchant_id, decision, rules, card_token, coalesce(device_id, ''), coalesce(ip, ''),
+const recordColumns = `payment_id, merchant_id, decision, rules, card_token, coalesce(card_fingerprint, ''),
+	coalesce(device_id, ''), coalesce(ip, ''),
 	coalesce(email, ''), device_cards, ip_cards, amount_minor, currency, latency_us, created_at`
 
 func scanRecord(row pgx.Row) (Record, error) {
@@ -56,7 +69,7 @@ func scanRecord(row pgx.Row) (Record, error) {
 		minor    int64
 		currency string
 	)
-	err := row.Scan(&r.PaymentID, &r.MerchantID, &r.Decision, &r.Rules, &r.CardToken, &r.DeviceID, &r.IP,
+	err := row.Scan(&r.PaymentID, &r.MerchantID, &r.Decision, &r.Rules, &r.CardToken, &r.CardFingerprint, &r.DeviceID, &r.IP,
 		&r.Email, &r.DeviceCards, &r.IPCards, &minor, &currency, &r.LatencyUS, &r.CreatedAt)
 	if err != nil {
 		return Record{}, err
@@ -86,12 +99,12 @@ func (s *Store) Decision(ctx context.Context, paymentID uuid.UUID) (Record, bool
 // SaveDecision stores r unless the payment already has a decision, and returns the one stored.
 func (s *Store) SaveDecision(ctx context.Context, r Record) (Record, error) {
 	saved, err := scanRecord(s.pool.QueryRow(ctx, `
-		INSERT INTO decisions (payment_id, merchant_id, decision, rules, card_token, device_id, ip, email,
-		                       device_cards, ip_cards, amount_minor, currency, latency_us)
-		VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), NULLIF($7, ''), NULLIF($8, ''), $9, $10, $11, $12, $13)
+		INSERT INTO decisions (payment_id, merchant_id, decision, rules, card_token, card_fingerprint, device_id, ip,
+		                       email, device_cards, ip_cards, amount_minor, currency, latency_us)
+		VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), NULLIF($7, ''), NULLIF($8, ''), NULLIF($9, ''), $10, $11, $12, $13, $14)
 		ON CONFLICT (payment_id) DO NOTHING
 		RETURNING `+recordColumns,
-		r.PaymentID, r.MerchantID, r.Decision, r.Rules, r.CardToken, r.DeviceID, r.IP, r.Email,
+		r.PaymentID, r.MerchantID, r.Decision, r.Rules, r.CardToken, r.CardFingerprint, r.DeviceID, r.IP, r.Email,
 		r.DeviceCards, r.IPCards, r.Amount.Minor, r.Amount.Currency.Code(), r.LatencyUS))
 	if errors.Is(err, pgx.ErrNoRows) {
 		existing, _, loadErr := s.Decision(ctx, r.PaymentID)
@@ -108,7 +121,7 @@ func (s *Store) Blocklisted(ctx context.Context, req Request) (bool, error) {
 	err := s.pool.QueryRow(ctx, `
 		SELECT EXISTS (SELECT 1 FROM blocklist WHERE (kind, value) IN
 			(('card', $1), ('device', $2), ('ip', $3), ('email', $4)))`,
-		req.CardToken, req.DeviceID, req.IP, req.Email).Scan(&hit)
+		req.Card(), req.DeviceID, req.IP, req.Email).Scan(&hit)
 	if err != nil {
 		return false, fmt.Errorf("blocklist: %w", err)
 	}

@@ -21,6 +21,7 @@ import (
 	"github.com/Gandalff2k/PayFlow/internal/contracts"
 	"github.com/Gandalff2k/PayFlow/internal/payments/app"
 	"github.com/Gandalff2k/PayFlow/internal/payments/bank"
+	"github.com/Gandalff2k/PayFlow/internal/payments/card/cardtest"
 	"github.com/Gandalff2k/PayFlow/internal/payments/domain"
 	"github.com/Gandalff2k/PayFlow/internal/payments/renewals"
 	"github.com/Gandalff2k/PayFlow/internal/platform/kafka"
@@ -60,9 +61,9 @@ func TestRedeliveredRenewalChargesOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	svc := app.NewService(pool, map[string]app.Bank{"bank_a": bank.NewClients(endpoints, time.Second, prometheus.NewRegistry())["bank_a"]},
-		approveAll{}, app.Config{
+		approveAll{}, &cardtest.Vault{}, app.Config{
 			Routes: routes, Pricing: domain.Pricing{BPS: 290, FixedMinor: 30}, IdempotencyLease: 5 * time.Second,
-			PaymentBudget: 3 * time.Second, InquirySchedule: []time.Duration{time.Second}, RiskTimeout: time.Second,
+			PaymentBudget: 3 * time.Second, InquirySchedule: []time.Duration{time.Second}, RiskTimeout: time.Second, VaultTimeout: time.Second,
 		}, slog.New(slog.DiscardHandler), prometheus.NewRegistry())
 	h := renewals.Handler{Payments: svc}
 
@@ -147,10 +148,10 @@ func TestRenewalOnASlowCardIsCapturedByInquiry(t *testing.T) {
 		t.Fatal(err)
 	}
 	svc := app.NewService(pool, map[string]app.Bank{"bank_a": bank.NewClients(endpoints, 300*time.Millisecond, prometheus.NewRegistry())["bank_a"]},
-		approveAll{}, app.Config{
+		approveAll{}, &cardtest.Vault{}, app.Config{
 			Routes: routes, Pricing: domain.Pricing{BPS: 290, FixedMinor: 30}, IdempotencyLease: 5 * time.Second,
 			PaymentBudget: 2 * time.Second, InquirySchedule: []time.Duration{100 * time.Millisecond, 500 * time.Millisecond, 500 * time.Millisecond},
-			RiskTimeout: time.Second,
+			RiskTimeout: time.Second, VaultTimeout: time.Second,
 		}, slog.New(slog.DiscardHandler), prometheus.NewRegistry())
 	ctx, cancel := context.WithCancel(context.Background())
 	recovery := svc.NewRecovery(app.RecoveryConfig{PollInterval: 20 * time.Millisecond, BatchSize: 10, Lease: 5 * time.Second},

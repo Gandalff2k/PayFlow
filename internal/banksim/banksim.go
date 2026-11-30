@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/Gandalff2k/PayFlow/internal/platform/cardnum"
 	"github.com/Gandalff2k/PayFlow/internal/platform/money"
 )
 
@@ -24,8 +25,8 @@ type Config struct {
 	Banks     []string
 	Latency   time.Duration
 	SlowDelay time.Duration
-	// Profiles: per bank, a share of otherwise approved charges for plain approving cards
-	// (tok_ok, tok_ok_*) that this bank declines with its own code.
+	// Profiles: per bank, a share of otherwise approved charges for unscripted approving cards
+	// (4242…, simulator range 00) that this bank declines with its own code.
 	Profiles map[string]Profile
 }
 
@@ -54,8 +55,14 @@ func ParseProfiles(spec string) (map[string]Profile, error) {
 
 type ChargeRequest struct {
 	AttemptID string       `json:"attempt_id"`
-	CardToken string       `json:"card_token"`
+	Card      Card         `json:"card"`
 	Amount    money.Amount `json:"amount"`
+}
+
+type Card struct {
+	PAN      string `json:"pan"`
+	ExpMonth int    `json:"exp_month"`
+	ExpYear  int    `json:"exp_year"`
 }
 
 type ChargeResponse struct {
@@ -83,7 +90,7 @@ const (
 )
 
 type charge struct {
-	token    string
+	pan      string
 	result   ChargeResponse
 	readyAt  time.Time
 	reversed bool
@@ -139,18 +146,29 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /banks/{bank}/v1/charges/{attempt_id}", s.getCharge)
 	mux.HandleFunc("POST /banks/{bank}/v1/reversals", s.reverse)
 	mux.HandleFunc("POST /banks/{bank}/v1/refunds", s.refund)
-	mux.HandleFunc("PUT /v1/test/cards/{token}/script", s.setScript)
-	mux.HandleFunc("GET /v1/test/cards/{token}/charges", s.cardCharges)
+	// The PAN goes in the body, never in a URL that access logs would keep.
+	mux.HandleFunc("PUT /v1/test/cards/script", s.setScript)
+	mux.HandleFunc("POST /v1/test/cards/charges", s.cardCharges)
 	mux.HandleFunc("GET /v1/test/banks", s.listBanks)
 	mux.HandleFunc("PUT /v1/test/banks/{bank}/mode", s.setMode)
 }
 
-var tokenOutcomes = map[string]string{
-	"tok_ok":                 "approved",
-	"tok_slow":               "slow",
-	"tok_insufficient_funds": "insufficient_funds",
-	"tok_do_not_honor":       "do_not_honor",
-	"tok_stolen":             "stolen_card",
+// Published test PANs.
+var panOutcomes = map[string]string{
+	"4242424242424242": "approved",
+	"4000000000009995": "insufficient_funds",
+	"4000000000000002": "do_not_honor",
+	"4000000000009979": "stolen_card",
+}
+
+// rangeOutcomes: the two digits after the simulator prefix choose the outcome.
+var rangeOutcomes = map[string]string{
+	"00": "approved",
+	"01": "insufficient_funds",
+	"02": "do_not_honor",
+	"03": "stolen_card",
+	"04": "slow",
+	"05": "processing_error",
 }
 
 var scriptOutcomes = map[string]bool{
@@ -170,8 +188,8 @@ func (s *Server) bankFor(w http.ResponseWriter, r *http.Request) (string, *bank,
 
 func (s *Server) charge(w http.ResponseWriter, r *http.Request) {
 	var req ChargeRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.AttemptID == "" || !req.Amount.IsPositive() {
-		http.Error(w, "attempt_id and a positive amount are required", http.StatusBadRequest)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.AttemptID == "" || req.Card.PAN == "" || !req.Amount.IsPositive() {
+		http.Error(w, "attempt_id, card and a positive amount are required", http.StatusBadRequest)
 		return
 	}
 
@@ -221,13 +239,13 @@ func (s *Server) charge(w http.ResponseWriter, r *http.Request) {
 
 // newCharge runs under s.mu. lost means the request never reached the bank.
 func (s *Server) newCharge(b *bank, req ChargeRequest) (*charge, bool) {
-	c := &charge{token: req.CardToken, readyAt: s.now()}
+	c := &charge{pan: req.Card.PAN, readyAt: s.now()}
 	if b.mode == ModeDown {
 		// The bank fails before reaching the issuer, so the card's script is not used.
 		c.result = ChargeResponse{Status: "declined", DeclineCode: "processing_error"}
 		return c, false
 	}
-	outcome, scripted := s.nextOutcome(req.CardToken)
+	outcome, scripted := s.nextOutcome(req.Card.PAN)
 	if p, ok := s.cfg.Profiles[b.name]; ok && !scripted && outcome == "approved" && draw(b.name, req.AttemptID) < p.Rate {
 		outcome = p.Code
 	}
@@ -247,27 +265,29 @@ func (s *Server) newCharge(b *bank, req ChargeRequest) (*charge, bool) {
 	return c, false
 }
 
-// nextOutcome runs under s.mu. A scripted token answers its steps in order across all banks, one
+// nextOutcome runs under s.mu. A scripted card answers its steps in order across all banks, one
 // per new charge; the last step repeats.
-func (s *Server) nextOutcome(token string) (string, bool) {
-	script, scripted := s.scripts[token]
+func (s *Server) nextOutcome(pan string) (string, bool) {
+	script, scripted := s.scripts[pan]
 	if !scripted {
-		if o, known := tokenOutcomes[token]; known {
-			return o, false
-		}
-		// Token families give each simulated customer a card of their own with a known outcome.
-		switch {
-		case strings.HasPrefix(token, "tok_ok_"):
-			return "approved", false
-		case strings.HasPrefix(token, "tok_insufficient_funds_"):
-			return "insufficient_funds", false
-		}
-		return "do_not_honor", false
+		return cardOutcome(pan), false
 	}
 	if len(script) > 1 {
-		s.scripts[token] = script[1:]
+		s.scripts[pan] = script[1:]
 	}
 	return script[0], true
+}
+
+func cardOutcome(pan string) string {
+	if o, known := panOutcomes[pan]; known {
+		return o
+	}
+	if rest, ok := strings.CutPrefix(pan, cardnum.SimulatorPrefix); ok && len(pan) == cardnum.SimulatorPANLength && cardnum.Valid(pan) {
+		if o, known := rangeOutcomes[rest[:2]]; known {
+			return o
+		}
+	}
+	return "do_not_honor"
 }
 
 // draw maps (bank, attempt) to [0, 1): the same attempt always gets the same answer, as an
@@ -380,15 +400,16 @@ func decideRefund(b *bank, req RefundRequest) RefundResponse {
 	return RefundResponse{Status: "completed", BankRef: "rf_" + uuid.NewString()}
 }
 
-// setScript makes the token answer the listed outcomes in order, one per new charge on any bank;
+// setScript makes the card answer the listed outcomes in order, one per new charge on any bank;
 // the last one repeats. A repeated attempt_id is served from the stored result and does not use a
 // step.
 func (s *Server) setScript(w http.ResponseWriter, r *http.Request) {
 	var body struct {
+		PAN      string   `json:"pan"`
 		Outcomes []string `json:"outcomes"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.Outcomes) == 0 {
-		http.Error(w, "outcomes are required", http.StatusBadRequest)
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.PAN == "" || len(body.Outcomes) == 0 {
+		http.Error(w, "pan and outcomes are required", http.StatusBadRequest)
 		return
 	}
 	for _, o := range body.Outcomes {
@@ -398,7 +419,7 @@ func (s *Server) setScript(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.mu.Lock()
-	s.scripts[r.PathValue("token")] = body.Outcomes
+	s.scripts[body.PAN] = body.Outcomes
 	s.mu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -411,14 +432,20 @@ type CardCharge struct {
 	Requests  int    `json:"requests"`
 }
 
-// cardCharges lists every charge the banks hold for a token, so a test can count real charges.
+// cardCharges lists every charge the banks hold for a card, so a test can count real charges.
 func (s *Server) cardCharges(w http.ResponseWriter, r *http.Request) {
-	token := r.PathValue("token")
+	var body struct {
+		PAN string `json:"pan"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.PAN == "" {
+		http.Error(w, "pan is required", http.StatusBadRequest)
+		return
+	}
 	s.mu.Lock()
 	out := []CardCharge{}
 	for name, b := range s.banks {
 		for id, c := range b.charges {
-			if c.token == token {
+			if c.pan == body.PAN {
 				out = append(out, CardCharge{Bank: name, AttemptID: id, Status: c.result.Status, Reversed: c.reversed, Requests: c.requests})
 			}
 		}

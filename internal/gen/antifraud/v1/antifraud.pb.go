@@ -128,15 +128,18 @@ func (Decision) EnumDescriptor() ([]byte, []int) {
 }
 
 type CheckRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	PaymentId     string                 `protobuf:"bytes,1,opt,name=payment_id,json=paymentId,proto3" json:"payment_id,omitempty"`
-	MerchantId    string                 `protobuf:"bytes,2,opt,name=merchant_id,json=merchantId,proto3" json:"merchant_id,omitempty"`
-	Amount        *Money                 `protobuf:"bytes,3,opt,name=amount,proto3" json:"amount,omitempty"`
-	CardToken     string                 `protobuf:"bytes,4,opt,name=card_token,json=cardToken,proto3" json:"card_token,omitempty"`
-	Initiator     Initiator              `protobuf:"varint,5,opt,name=initiator,proto3,enum=antifraud.v1.Initiator" json:"initiator,omitempty"`
-	Customer      *Customer              `protobuf:"bytes,6,opt,name=customer,proto3" json:"customer,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	PaymentId  string                 `protobuf:"bytes,1,opt,name=payment_id,json=paymentId,proto3" json:"payment_id,omitempty"`
+	MerchantId string                 `protobuf:"bytes,2,opt,name=merchant_id,json=merchantId,proto3" json:"merchant_id,omitempty"`
+	Amount     *Money                 `protobuf:"bytes,3,opt,name=amount,proto3" json:"amount,omitempty"`
+	CardToken  string                 `protobuf:"bytes,4,opt,name=card_token,json=cardToken,proto3" json:"card_token,omitempty"`
+	Initiator  Initiator              `protobuf:"varint,5,opt,name=initiator,proto3,enum=antifraud.v1.Initiator" json:"initiator,omitempty"`
+	Customer   *Customer              `protobuf:"bytes,6,opt,name=customer,proto3" json:"customer,omitempty"`
+	// Vault's fingerprint of the card: one card tokenized twice has one fingerprint and two tokens.
+	// Card rules use it; without it they fall back to card_token.
+	CardFingerprint string `protobuf:"bytes,7,opt,name=card_fingerprint,json=cardFingerprint,proto3" json:"card_fingerprint,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *CheckRequest) Reset() {
@@ -209,6 +212,13 @@ func (x *CheckRequest) GetCustomer() *Customer {
 		return x.Customer
 	}
 	return nil
+}
+
+func (x *CheckRequest) GetCardFingerprint() string {
+	if x != nil {
+		return x.CardFingerprint
+	}
+	return ""
 }
 
 type Money struct {
@@ -381,7 +391,7 @@ var File_antifraud_v1_antifraud_proto protoreflect.FileDescriptor
 
 const file_antifraud_v1_antifraud_proto_rawDesc = "" +
 	"\n" +
-	"\x1cantifraud/v1/antifraud.proto\x12\fantifraud.v1\"\x85\x02\n" +
+	"\x1cantifraud/v1/antifraud.proto\x12\fantifraud.v1\"\xb0\x02\n" +
 	"\fCheckRequest\x12\x1d\n" +
 	"\n" +
 	"payment_id\x18\x01 \x01(\tR\tpaymentId\x12\x1f\n" +
@@ -391,7 +401,8 @@ const file_antifraud_v1_antifraud_proto_rawDesc = "" +
 	"\n" +
 	"card_token\x18\x04 \x01(\tR\tcardToken\x125\n" +
 	"\tinitiator\x18\x05 \x01(\x0e2\x17.antifraud.v1.InitiatorR\tinitiator\x122\n" +
-	"\bcustomer\x18\x06 \x01(\v2\x16.antifraud.v1.CustomerR\bcustomer\"9\n" +
+	"\bcustomer\x18\x06 \x01(\v2\x16.antifraud.v1.CustomerR\bcustomer\x12)\n" +
+	"\x10card_fingerprint\x18\a \x01(\tR\x0fcardFingerprint\"9\n" +
 	"\x05Money\x12\x14\n" +
 	"\x05minor\x18\x01 \x01(\x03R\x05minor\x12\x1a\n" +
 	"\bcurrency\x18\x02 \x01(\tR\bcurrency\"M\n" +

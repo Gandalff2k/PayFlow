@@ -17,6 +17,9 @@ scrape_configs:
   - job_name: antifraud
     static_configs:
       - targets: ["antifraud-1:8080", "antifraud-2:8080"]
+  - job_name: vault
+    static_configs:
+      - targets: ["vault:8080"]
   - job_name: trafficgen
     static_configs:
       - targets: ["trafficgen:8080"]

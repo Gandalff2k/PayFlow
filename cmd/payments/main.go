@@ -13,6 +13,7 @@ import (
 	"github.com/Gandalff2k/PayFlow/internal/payments/httpapi"
 	"github.com/Gandalff2k/PayFlow/internal/payments/renewals"
 	"github.com/Gandalff2k/PayFlow/internal/payments/risk"
+	"github.com/Gandalff2k/PayFlow/internal/payments/vault"
 	platform "github.com/Gandalff2k/PayFlow/internal/platform/app"
 	"github.com/Gandalff2k/PayFlow/internal/platform/config"
 	"github.com/Gandalff2k/PayFlow/internal/platform/db"
@@ -39,6 +40,8 @@ type settings struct {
 	relay                     outbox.RelayConfig
 	antifraudAddr             string
 	riskTimeout               time.Duration
+	vaultURL, vaultAPIKey     string
+	vaultTimeout              time.Duration
 	recovery                  app.RecoveryConfig
 }
 
@@ -90,6 +93,12 @@ func loadSettings() (settings, error) {
 	collect(err)
 	s.riskTimeout, err = config.Duration("ANTIFRAUD_TIMEOUT", 50*time.Millisecond)
 	collect(err)
+	s.vaultURL, err = config.Required("VAULT_URL")
+	collect(err)
+	s.vaultAPIKey, err = config.Required("VAULT_API_KEY")
+	collect(err)
+	s.vaultTimeout, err = config.Duration("VAULT_TIMEOUT", 200*time.Millisecond)
+	collect(err)
 	if len(errs) > 0 {
 		return s, fmt.Errorf("config: %w", errors.Join(errs...))
 	}
@@ -129,13 +138,14 @@ func initPayments(ctx context.Context, env platform.Env) (platform.Components, e
 	for name, c := range bank.NewClients(cfg.banks, cfg.bankTimeout, env.Registry) {
 		banks[name] = c
 	}
-	svc := app.NewService(pool, banks, antifraud, app.Config{
+	svc := app.NewService(pool, banks, antifraud, vault.New(cfg.vaultURL, cfg.vaultAPIKey), app.Config{
 		Routes:           cfg.routes,
 		Pricing:          domain.Pricing{BPS: int64(cfg.feeBPS), FixedMinor: int64(cfg.feeFixed)},
 		IdempotencyLease: cfg.lease,
 		PaymentBudget:    cfg.budget,
 		InquirySchedule:  cfg.inquiries,
 		RiskTimeout:      cfg.riskTimeout,
+		VaultTimeout:     cfg.vaultTimeout,
 		FailClosed:       config.Set("ANTIFRAUD_FAIL_CLOSED_MERCHANTS"),
 		NoFailover:       config.Set("FAILOVER_DISABLED_MERCHANTS"),
 	}, env.Log, env.Registry)

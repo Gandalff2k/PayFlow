@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/Gandalff2k/PayFlow/internal/payments/card"
 	"github.com/Gandalff2k/PayFlow/internal/platform/money"
 )
 
@@ -69,7 +70,7 @@ func TestErrorSplit(t *testing.T) {
 	}
 	closedURL := "http://" + ln.Addr().String()
 	_ = ln.Close()
-	if _, err := client(t, closedURL, time.Second).Charge(t.Context(), uuid.New(), "tok", money.New(1, money.USD)); !errors.Is(err, ErrNotSent) {
+	if _, err := client(t, closedURL, time.Second).Charge(t.Context(), uuid.New(), card.Card{PAN: "4242424242424242"}, money.New(1, money.USD)); !errors.Is(err, ErrNotSent) {
 		t.Fatalf("refused connection: %v", err)
 	}
 
@@ -77,7 +78,7 @@ func TestErrorSplit(t *testing.T) {
 		time.Sleep(200 * time.Millisecond)
 	}))
 	defer slow.Close()
-	if _, err := client(t, slow.URL, 50*time.Millisecond).Charge(t.Context(), uuid.New(), "tok", money.New(1, money.USD)); !errors.Is(err, ErrOutcomeUnknown) {
+	if _, err := client(t, slow.URL, 50*time.Millisecond).Charge(t.Context(), uuid.New(), card.Card{PAN: "4242424242424242"}, money.New(1, money.USD)); !errors.Is(err, ErrOutcomeUnknown) {
 		t.Fatalf("timeout: %v", err)
 	}
 
@@ -85,7 +86,7 @@ func TestErrorSplit(t *testing.T) {
 		w.WriteHeader(http.StatusBadGateway)
 	}))
 	defer failing.Close()
-	if _, err := client(t, failing.URL, time.Second).Charge(t.Context(), uuid.New(), "tok", money.New(1, money.USD)); !errors.Is(err, ErrOutcomeUnknown) {
+	if _, err := client(t, failing.URL, time.Second).Charge(t.Context(), uuid.New(), card.Card{PAN: "4242424242424242"}, money.New(1, money.USD)); !errors.Is(err, ErrOutcomeUnknown) {
 		t.Fatalf("5xx: %v", err)
 	}
 

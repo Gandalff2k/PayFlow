@@ -16,8 +16,10 @@ type RiskRequest struct {
 	MerchantID string
 	Amount     money.Amount
 	CardToken  string
-	Initiator  domain.Initiator
-	Customer   domain.Customer
+	// CardFingerprint is vault's: one card tokenized twice has one fingerprint and two tokens.
+	CardFingerprint string
+	Initiator       domain.Initiator
+	Customer        domain.Customer
 }
 
 // RiskChecker is antifraud's Check. It must be idempotent per payment id: a takeover asks again.
