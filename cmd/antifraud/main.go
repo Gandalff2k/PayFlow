@@ -9,12 +9,14 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/Gandalff2k/PayFlow/internal/antifraud"
+	"github.com/Gandalff2k/PayFlow/internal/contracts"
 	antifraudv1 "github.com/Gandalff2k/PayFlow/internal/gen/antifraud/v1"
 	platform "github.com/Gandalff2k/PayFlow/internal/platform/app"
 	"github.com/Gandalff2k/PayFlow/internal/platform/config"
 	"github.com/Gandalff2k/PayFlow/internal/platform/db"
 	"github.com/Gandalff2k/PayFlow/internal/platform/grpcx"
 	"github.com/Gandalff2k/PayFlow/internal/platform/httpx"
+	"github.com/Gandalff2k/PayFlow/internal/platform/kafka"
 	"github.com/Gandalff2k/PayFlow/migrations"
 )
 
@@ -28,8 +30,9 @@ func initAntifraud(ctx context.Context, env platform.Env) (platform.Components, 
 	window, err3 := config.Duration("VELOCITY_WINDOW", 10*time.Minute)
 	deviceCards, err4 := config.Int("DEVICE_CARD_LIMIT", 3)
 	ipCards, err5 := config.Int("IP_CARD_LIMIT", 5)
+	brokers, err6 := config.Required("KAFKA_BROKERS")
 	grpcAddr := config.String("GRPC_ADDR", ":9090")
-	if err := errors.Join(err1, err2, err3, err4, err5); err != nil {
+	if err := errors.Join(err1, err2, err3, err4, err5, err6); err != nil {
 		return platform.Components{}, fmt.Errorf("config: %w", err)
 	}
 	redisOpts, err := redis.ParseURL(redisURL)
@@ -45,6 +48,19 @@ func initAntifraud(ctx context.Context, env platform.Env) (platform.Components, 
 	store := antifraud.NewStore(pool)
 	svc := antifraud.NewService(store, antifraud.NewVelocity(rdb, window),
 		antifraud.Limits{Window: window, DeviceCards: deviceCards, IPCards: ipCards}, env.Registry)
+	disputes, err := kafka.NewConsumer(kafka.ConsumerConfig{
+		Brokers:        brokers,
+		Group:          antifraud.DisputesConsumer,
+		Topics:         map[string]string{contracts.TopicDisputesEvents: contracts.TopicDisputesEvents + ".dlq." + antifraud.DisputesConsumer},
+		MaxAttempts:    5,
+		BaseBackoff:    200 * time.Millisecond,
+		HandlerTimeout: 10 * time.Second,
+	}, antifraud.NewDisputeLearner(store, env.Log, env.Registry).Handle, env.Log, env.Registry)
+	if err != nil {
+		_ = rdb.Close()
+		pool.Close()
+		return platform.Components{}, err
+	}
 	srv := grpcx.NewServer(env.Log, env.Registry)
 	antifraudv1.RegisterAntifraudServiceServer(srv, antifraud.NewGRPCServer(svc, env.Log))
 
@@ -53,8 +69,11 @@ func initAntifraud(ctx context.Context, env platform.Env) (platform.Components, 
 			db.Check(pool),
 			{Name: "redis", Fn: func(ctx context.Context) error { return rdb.Ping(ctx).Err() }},
 		},
-		Workers: []platform.Worker{{Name: "grpc", Run: func(ctx context.Context) error { return grpcx.Serve(ctx, srv, grpcAddr) }}},
-		Routes:  antifraud.NewHTTPHandler(store, env.Log).Routes,
+		Workers: []platform.Worker{
+			{Name: "grpc", Run: func(ctx context.Context) error { return grpcx.Serve(ctx, srv, grpcAddr) }},
+			{Name: "disputes-consumer", Run: disputes.Run},
+		},
+		Routes: antifraud.NewHTTPHandler(store, env.Log).Routes,
 		Close: func() {
 			_ = rdb.Close()
 			pool.Close()

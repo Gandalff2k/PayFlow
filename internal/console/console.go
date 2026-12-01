@@ -39,17 +39,26 @@ func Routes(up Upstreams) (func(mux *http.ServeMux), error) {
 	}, nil
 }
 
+// proxy forwards /api/<name>/… to the service, except its /internal/ routes: those skip merchant
+// scoping and are meant for other services only.
 func proxy(prefix, upstream string) (http.Handler, error) {
 	target, err := url.Parse(upstream)
 	if err != nil {
 		return nil, fmt.Errorf("upstream %q: %w", upstream, err)
 	}
-	return &httputil.ReverseProxy{
+	rp := &httputil.ReverseProxy{
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.SetURL(target)
 			r.Out.URL.Path = strings.TrimPrefix(r.In.URL.Path, prefix)
 			r.Out.URL.RawPath = ""
 			r.Out.Host = target.Host
 		},
-	}, nil
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(strings.TrimPrefix(r.URL.Path, prefix), "/internal/") {
+			http.NotFound(w, r)
+			return
+		}
+		rp.ServeHTTP(w, r)
+	}), nil
 }

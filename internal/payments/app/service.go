@@ -26,7 +26,7 @@ import (
 )
 
 type Bank interface {
-	Charge(ctx context.Context, attemptID uuid.UUID, c card.Card, amount money.Amount) (bank.ChargeResult, error)
+	Charge(ctx context.Context, attemptID, paymentID uuid.UUID, c card.Card, amount money.Amount) (bank.ChargeResult, error)
 	Inquire(ctx context.Context, attemptID uuid.UUID) (bank.InquiryResult, error)
 	Reverse(ctx context.Context, attemptID uuid.UUID) error
 	Refund(ctx context.Context, refundID uuid.UUID, bankRef string, amount money.Amount) (bank.RefundResult, error)
@@ -304,7 +304,7 @@ func (s *Service) chargeAttempt(ctx context.Context, p domain.Payment, c card.Ca
 	if !ok {
 		return nil, fmt.Errorf("attempt %s: unknown bank %s", a.ID, a.Bank)
 	}
-	result, err := b.Charge(ctx, a.ID, c, p.Amount)
+	result, err := b.Charge(ctx, a.ID, p.ID, c, p.Amount)
 	var code string
 	switch {
 	case errors.Is(err, bank.ErrNotSent):
@@ -537,7 +537,7 @@ func (s *Service) applyCommand(ctx context.Context, tx pgx.Tx, paymentID uuid.UU
 		return snapshot{}, err
 	}
 	events, err := domain.Decide(current.payment, build(current.payment))
-	if err != nil {
+	if err != nil || len(events) == 0 {
 		return current, err
 	}
 	appended, err := eventstore.Append(ctx, tx, paymentID, current.payment.Version, events, metadata(current.payment.MerchantID, paymentID))
@@ -587,6 +587,33 @@ func (s *Service) Get(ctx context.Context, merchantID string, id uuid.UUID) (Pay
 	return out, true, nil
 }
 
+// GetInternal is for other services (disputes): any merchant's payment, without the timeline.
+func (s *Service) GetInternal(ctx context.Context, id uuid.UUID) (PaymentJSON, bool, error) {
+	snap, err := loadSnapshot(ctx, s.pool, id)
+	if err != nil || !snap.payment.Exists() {
+		return PaymentJSON{}, false, err
+	}
+	return snap.paymentJSON(), true, nil
+}
+
+// RecordDispute applies disputes.events to the payment. A payment this service does not have is
+// reported as such, so the consumer can skip it.
+func (s *Service) RecordDispute(ctx context.Context, paymentID uuid.UUID, cmd domain.RecordDispute) error {
+	return db.InTx(ctx, s.pool, func(tx pgx.Tx) error {
+		current, err := loadSnapshot(ctx, tx, paymentID)
+		if err != nil {
+			return err
+		}
+		if !current.payment.Exists() {
+			return ErrUnknownPayment
+		}
+		_, err = s.applyCommand(ctx, tx, paymentID, func(domain.Payment) domain.Command { return cmd })
+		return err
+	})
+}
+
+var ErrUnknownPayment = errors.New("unknown payment")
+
 func (s *Service) List(ctx context.Context, merchantID string, before *uuid.UUID, limit int) ([]PaymentSummary, error) {
 	return listPayments(ctx, s.pool, merchantID, before, limit)
 }
@@ -619,6 +646,9 @@ func inProgressResponse() Response {
 // so a retry with the same key can succeed later.
 func refundRejection(err error, status domain.Status) (resp Response, stored, ok bool) {
 	switch {
+	case errors.Is(err, domain.ErrPaymentDisputed):
+		// Not stored: once the dispute is won, a retry with the same key may refund.
+		return ErrorResponse(http.StatusConflict, "payment_disputed", "the payment has an open dispute", nil), false, true
 	case errors.Is(err, domain.ErrRefundInProgress):
 		return ErrorResponse(http.StatusConflict, "refund_in_progress", "another refund on this payment is still pending", nil), false, true
 	case errors.Is(err, domain.ErrNotRefundable):

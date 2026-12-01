@@ -92,6 +92,18 @@ type RefundFailed struct {
 	Code     string    `json:"code"`
 }
 
+// DisputeOpened and DisputeClosed record a chargeback that disputes runs; they never leave
+// payments as integration events.
+type DisputeOpened struct {
+	DisputeID uuid.UUID    `json:"dispute_id"`
+	Amount    money.Amount `json:"amount"`
+}
+
+type DisputeClosed struct {
+	DisputeID uuid.UUID     `json:"dispute_id"`
+	Outcome   DisputeStatus `json:"outcome"`
+}
+
 func (PaymentCreated) EventType() string      { return "PaymentCreated" }
 func (RiskAssessed) EventType() string        { return "RiskAssessed" }
 func (AttemptStarted) EventType() string      { return "AttemptStarted" }
@@ -106,6 +118,8 @@ func (PaymentDeclined) EventType() string     { return "PaymentDeclined" }
 func (RefundStarted) EventType() string       { return "RefundStarted" }
 func (RefundCompleted) EventType() string     { return "RefundCompleted" }
 func (RefundFailed) EventType() string        { return "RefundFailed" }
+func (DisputeOpened) EventType() string       { return "DisputeOpened" }
+func (DisputeClosed) EventType() string       { return "DisputeClosed" }
 
 // SchemaVersion of every payments domain event; bumped per type when a payload changes meaning.
 const SchemaVersion = 1
@@ -145,6 +159,8 @@ var decoders = map[string]func([]byte) (Event, error){
 	RefundStarted{}.EventType():       decodeAs[RefundStarted],
 	RefundCompleted{}.EventType():     decodeAs[RefundCompleted],
 	RefundFailed{}.EventType():        decodeAs[RefundFailed],
+	DisputeOpened{}.EventType():       decodeAs[DisputeOpened],
+	DisputeClosed{}.EventType():       decodeAs[DisputeClosed],
 }
 
 func decodeAs[T Event](payload []byte) (Event, error) {

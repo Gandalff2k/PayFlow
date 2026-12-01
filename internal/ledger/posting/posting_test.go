@@ -88,3 +88,35 @@ func TestValidateRejectsUnbalanced(t *testing.T) {
 		t.Fatalf("mixed currencies: %v", err)
 	}
 }
+
+func TestDisputePostingsBalanceAndEmptyTheReserve(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		cur := rapid.SampledFrom([]money.Currency{money.USD, money.JPY, money.KWD}).Draw(t, "currency")
+		amount := money.New(rapid.Int64Range(1, 1<<40).Draw(t, "amount"), cur)
+		fee := money.New(rapid.Int64Range(0, 1<<20).Draw(t, "fee"), cur)
+		dispute, pay := uuid.New(), uuid.New()
+		freeze, err := Freeze(dispute, pay, "m", amount)
+		if err != nil {
+			t.Fatal(err)
+		}
+		release, err := Release(dispute, pay, "m", amount)
+		if err != nil {
+			t.Fatal(err)
+		}
+		debit, err := Debit(dispute, pay, "m", "bank_a", amount, fee)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if release.ID != debit.ID || release.ID == freeze.ID {
+			t.Fatalf("release and debit must share the settlement id, distinct from the freeze")
+		}
+		for _, settled := range []Posting{release, debit} {
+			if got := balance([]Posting{freeze, settled}, MerchantReserved("m")); got != 0 {
+				t.Fatalf("%s leaves reserve %d", settled.Kind, got)
+			}
+		}
+		if got := -balance([]Posting{freeze, debit}, MerchantAvailable("m")); got != -amount.Minor-fee.Minor {
+			t.Fatalf("available after debit %d, want %d", got, -amount.Minor-fee.Minor)
+		}
+	})
+}

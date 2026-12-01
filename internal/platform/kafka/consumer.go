@@ -82,7 +82,19 @@ func NewConsumer(cfg ConsumerConfig, handle Handler, log *slog.Logger, reg prome
 		}, []string{"consumer", "result"}),
 		parts: map[topicPartition]*partitionWorker{},
 	}
-	reg.MustRegister(c.records)
+	// A service may run several consumers (payments: renewals and disputes); they share the
+	// counter, told apart by its consumer label.
+	if err := reg.Register(c.records); err != nil {
+		var already prometheus.AlreadyRegisteredError
+		if !errors.As(err, &already) {
+			return nil, fmt.Errorf("register consumer metrics: %w", err)
+		}
+		existing, ok := already.ExistingCollector.(*prometheus.CounterVec)
+		if !ok {
+			return nil, fmt.Errorf("register consumer metrics: %w", err)
+		}
+		c.records = existing
+	}
 	cl, err := kgo.NewClient(
 		kgo.SeedBrokers(strings.Split(cfg.Brokers, ",")...),
 		kgo.ConsumerGroup(cfg.Group),

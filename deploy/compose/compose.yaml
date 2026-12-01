@@ -100,11 +100,37 @@ x-antifraud: &antifraud
     SHUTDOWN_TIMEOUT: 25s
     DATABASE_URL: postgres://payflow:payflow@postgres:5432/antifraud?sslmode=disable
     REDIS_URL: redis://redis:6379/0
+    KAFKA_BROKERS: kafka:9092
   depends_on:
     antifraud-migrate:
       condition: service_completed_successfully
     redis:
       condition: service_healthy
+    kafka-init:
+      condition: service_completed_successfully
+  stop_grace_period: 30s
+  restart: unless-stopped
+
+x-disputes: &disputes
+  image: payflow/disputes:dev
+  pull_policy: never
+  environment: &disputes-env
+    HTTP_ADDR: ":8080"
+    LOG_LEVEL: info
+    SHUTDOWN_TIMEOUT: 25s
+    DATABASE_URL: postgres://payflow:payflow@postgres:5432/disputes?sslmode=disable
+    KAFKA_BROKERS: kafka:9092
+    PAYMENTS_URL: http://payments-1:8080
+    BILLING_URL: http://billing-1:8080
+    LEDGER_URL: http://ledger-1:8080
+    BANKSIM_URL: http://bank-sim:8080
+    BANKS: bank_a,bank_b,bank_c
+    DISPUTES_POLL_INTERVAL: 2s
+  depends_on:
+    disputes-migrate:
+      condition: service_completed_successfully
+    kafka-init:
+      condition: service_completed_successfully
   stop_grace_period: 30s
   restart: unless-stopped
 
@@ -215,8 +241,12 @@ services:
           --partitions 12 --config retention.ms=604800000
         $$topics --bootstrap-server kafka:9092 --create --if-not-exists --topic billing.events \
           --partitions 12 --config retention.ms=604800000
+        $$topics --bootstrap-server kafka:9092 --create --if-not-exists --topic disputes.events \
+          --partitions 12 --config retention.ms=2592000000
         for dlq in payments.events.dlq.ledger payments.events.dlq.billing payments.events.dlq.webhooks \
-                   billing.events.dlq.payments billing.events.dlq.webhooks; do
+                   billing.events.dlq.payments billing.events.dlq.webhooks \
+                   disputes.events.dlq.payments-disputes disputes.events.dlq.antifraud-disputes \
+                   disputes.events.dlq.billing disputes.events.dlq.webhooks; do
           $$topics --bootstrap-server kafka:9092 --create --if-not-exists --topic "$$dlq" \
             --partitions 1 --config retention.ms=2592000000
         done
@@ -285,6 +315,10 @@ services:
       # A share of plain approving cards each bank declines on its own, so failover has
       # something to win (H1).
       BANK_PROFILES: bank_a=do_not_honor:0.08;bank_b=do_not_honor:0.03
+      # Dispute time in minutes instead of days (stage 6).
+      CHARGEBACK_DELAY: 30s
+      CHARGEBACK_RESPOND_WITHIN: 2m
+      DISPUTE_DECISION_DELAY: 20s
     ports:
       - "18089:8080"
     restart: unless-stopped
@@ -400,6 +434,28 @@ services:
     stop_grace_period: 30s
     restart: unless-stopped
 
+  disputes-migrate:
+    build:
+      <<: *build
+      args:
+        SERVICE: disputes
+    image: payflow/disputes:dev
+    command: ["migrate"]
+    environment: *disputes-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  disputes-1:
+    <<: *disputes
+    ports:
+      - "18096:8080"
+
+  disputes-2:
+    <<: *disputes
+    ports:
+      - "18097:8080"
+
   trafficgen:
     build:
       <<: *build
@@ -447,6 +503,7 @@ services:
       ANTIFRAUD_URL: http://antifraud-1:8080
       TRAFFICGEN_URL: http://trafficgen:8080
       VAULT_URL: http://vault:8080
+      DISPUTES_URL: http://disputes-1:8080
     ports:
       - "18080:8080"
     depends_on:

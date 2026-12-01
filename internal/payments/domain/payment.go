@@ -105,7 +105,24 @@ var (
 	ErrRefundExceedsCaptured = errors.New("refund exceeds captured amount")
 	ErrInvalidAmount         = errors.New("amount must be positive")
 	ErrUnknownRefund         = errors.New("unknown refund")
+	ErrPaymentDisputed       = errors.New("payment has an open dispute")
 )
+
+type DisputeStatus string
+
+const (
+	DisputeOpen DisputeStatus = "open"
+	DisputeWon  DisputeStatus = "won"
+	DisputeLost DisputeStatus = "lost"
+)
+
+// Dispute is payments' copy of a chargeback, learned from disputes.events: enough to refuse a
+// refund while it is open and to keep a lost amount out of what can still be refunded.
+type Dispute struct {
+	ID     uuid.UUID
+	Amount money.Amount
+	Status DisputeStatus
+}
 
 type Attempt struct {
 	ID        uuid.UUID
@@ -149,6 +166,7 @@ type Payment struct {
 	Fee      money.Amount
 	Refunded money.Amount
 	Refunds  []Refund
+	Disputes []Dispute
 	Version  int
 }
 
@@ -197,6 +215,31 @@ func (p Payment) Refund(id uuid.UUID) (Refund, bool) {
 	return Refund{}, false
 }
 
+// Refundable is what the customer has not got back yet, by refund or by a lost chargeback.
 func (p Payment) Refundable() (money.Amount, error) {
-	return p.Amount.Sub(p.Refunded)
+	left, err := p.Amount.Sub(p.Refunded)
+	for _, d := range p.Disputes {
+		if err == nil && d.Status == DisputeLost {
+			left, err = left.Sub(d.Amount)
+		}
+	}
+	return left, err
+}
+
+func (p Payment) Dispute(id uuid.UUID) (Dispute, bool) {
+	for _, d := range p.Disputes {
+		if d.ID == id {
+			return d, true
+		}
+	}
+	return Dispute{}, false
+}
+
+func (p Payment) HasOpenDispute() bool {
+	for _, d := range p.Disputes {
+		if d.Status == DisputeOpen {
+			return true
+		}
+	}
+	return false
 }

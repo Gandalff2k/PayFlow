@@ -6,7 +6,7 @@ set -euo pipefail
 compose=(docker compose -f deploy/compose/compose.yaml)
 replicas=("payments-1:18081" "payments-2:18082" "ledger-1:18083" "ledger-2:18084" "billing-1:18085" "billing-2:18086"
   "webhooks-1:18087" "webhooks-2:18088" "bank-sim:18089" "merchant-sim:18091" "console:18080"
-  "antifraud-1:18092" "antifraud-2:18093" "trafficgen:18094" "vault:18095")
+  "antifraud-1:18092" "antifraud-2:18093" "trafficgen:18094" "vault:18095" "disputes-1:18096" "disputes-2:18097")
 
 cleanup() { "${compose[@]}" down -v --remove-orphans >/dev/null 2>&1 || true; }
 trap cleanup EXIT
@@ -343,13 +343,167 @@ checked_again() {
 wait_until "payments checking with antifraud again after its restart" 5 checked_again
 echo "ok: after antifraud restarts, a fail-closed merchant's payments are checked again within ${back_try}s"
 
+# Stage 6: disputes. Chargebacks come from bank-sim's test endpoint with short deadlines; the
+# saga finds the payment, freezes the amount, waits for the merchant and settles in the ledger.
+dsp() { curl -sS -H 'Content-Type: application/json' -H 'X-Merchant-Id: m_dispute' "$@"; }
+secret=$(dsp -d '{"url":"http://merchant-sim:8080/webhooks/m_dispute"}' http://localhost:18087/v1/webhook-endpoints | field secret)
+curl -fsS -X PUT -H 'Content-Type: application/json' -d "{\"secret\":\"${secret}\"}" http://localhost:18091/v1/endpoints/m_dispute/secret
+dispute_pay() { # key pan device
+  local r
+  r=$(dsp -H "Idempotency-Key: $1" \
+    -d "{\"amount\":{\"minor\":2000,\"currency\":\"USD\"},\"card_token\":\"$(tokenize "$2")\",\"customer\":{\"device_id\":\"$3\",\"ip\":\"198.18.1.1\"}}" \
+    http://localhost:18081/v1/payments)
+  [[ $(field status <<<"$r") == captured ]] || { echo "dispute payment $1: $r" >&2; exit 1; }
+  echo "$r"
+}
+chargeback() { # payment-json reason outcome-if-contested respond-within
+  local body
+  body=$(python3 - "$1" "$2" "$3" "$4" <<'PY'
+import json, sys
+p = json.loads(sys.argv[1])
+a = next(a for a in p["attempts"] if a["status"] == "approved")
+print(json.dumps({"bank": a["bank"], "attempt_id": a["id"], "reason": sys.argv[2],
+                  "outcome_if_contested": sys.argv[3], "respond_within": sys.argv[4]}))
+PY
+)
+  curl -fsS -H 'Content-Type: application/json' -d "$body" http://localhost:18089/v1/test/chargebacks | field case_id
+}
+dispute_of() { dsp "http://localhost:18096/v1/disputes?payment_id=$1" | field "disputes.0.$2" 2>/dev/null; }
+dispute_is() { [[ $(dispute_of "$1" status) == "$2" && $(dispute_of "$1" funds) == "$3" ]]; }
+dispute_balance() { curl -fsS http://localhost:18084/v1/merchants/m_dispute/balances | field "balances.0.$1"; }
+balance_is() { [[ $(dispute_balance available_minor) == "$1" && $(dispute_balance reserved_minor) == "$2" ]]; }
+payment_knows_dispute() { [[ $(dsp "http://localhost:18081/v1/payments/$1" | field disputes.0.status 2>/dev/null) == "$2" ]]; }
+
+# Each 20.00 payment: fee round_half_even(2000 × 290 / 10000) + 30 = 88, so 1912 available.
+won_pay=$(dispute_pay smoke-dsp-won 4242424242424242 dev_dsp_won)
+won_id=$(field id <<<"$won_pay")
+chargeback "$won_pay" product_not_received won 2m >/dev/null
+wait_until "dispute frozen and waiting for the merchant" 30 dispute_is "$won_id" needs_response frozen
+# The freeze moves the amount out of what the merchant can be paid: 1912 - 2000 = -88.
+wait_until "the disputed amount reserved in the ledger" 10 balance_is -88 2000
+echo "ok: a chargeback became a dispute with the amount frozen (available 1912 - 2000, reserved 2000)"
+wait_until "payments to learn of the dispute" 10 payment_knows_dispute "$won_id" open
+refused=$(dsp -w '\n%{http_code}' -H 'Idempotency-Key: smoke-dsp-refund' -d '{}' "http://localhost:18082/v1/payments/${won_id}/refunds")
+expect_status "$refused" 409 "refund during a dispute"
+[[ $(field error.code <<<"${refused%$'\n'*}") == payment_disputed ]] || { echo "refund during a dispute: $refused" >&2; exit 1; }
+echo "ok: a refund of a disputed payment is refused 409 payment_disputed"
+won_dispute=$(dispute_of "$won_id" id)
+contested=$(dsp -w '\n%{http_code}' -d '{"action":"contest","evidence":{"text":"delivered, tracking 1Z999"}}' \
+  "http://localhost:18097/v1/disputes/${won_dispute}/respond")
+expect_status "$contested" 200 "contest"
+wait_until "the bank to decide the contested dispute" 60 dispute_is "$won_id" won released
+wait_until "the reserve released" 10 balance_is 1912 0
+wait_until "payments to learn the dispute was won" 10 payment_knows_dispute "$won_id" won
+echo "ok: contested and won: funds released, payment shows the dispute won"
+
+# Unanswered fraud disputes, one on a payment with a device, one on a subscription's payment.
+fraud_pan=$(sim_pan 00 40)
+fraud_pay=$(dispute_pay smoke-dsp-fraud "$fraud_pan" dev_dsp_fraud)
+fraud_id=$(field id <<<"$fraud_pay")
+dsub_plan=$(dsp -H 'Idempotency-Key: smoke-dsp-plan' \
+  -d '{"name":"Dispute","amount":{"minor":999,"currency":"USD"},"interval":"month","interval_count":1}' \
+  http://localhost:18085/v1/plans | field id)
+dsub_id=$(dsp -H 'Idempotency-Key: smoke-dsp-sub' \
+  -d "{\"plan_id\":\"${dsub_plan}\",\"customer_ref\":\"cus_dispute\",\"card_token\":\"$(tokenize "$(sim_pan 00 41)")\"}" \
+  http://localhost:18085/v1/subscriptions | field id)
+dsub_field() { dsp "http://localhost:18085/v1/subscriptions/${dsub_id}" | field "$1"; }
+dsub_active() { [[ $(dsub_field status) == active ]]; }
+wait_until "dispute subscription active" 20 dsub_active
+dsub_pay=$(dsp "http://localhost:18081/v1/payments/$(dsub_field renewals.0.payment_id)")
+dsub_pay_id=$(field id <<<"$dsub_pay")
+chargeback "$fraud_pay" fraudulent lost 15s >/dev/null
+chargeback "$dsub_pay" fraudulent lost 15s >/dev/null
+wait_until "the unanswered fraud dispute lost and debited" 60 dispute_is "$fraud_id" lost debited
+wait_until "the subscription's fraud dispute lost and debited" 30 dispute_is "$dsub_pay_id" lost debited
+for id in "$fraud_id" "$dsub_pay_id"; do
+  # Our deadline and the bank's own close of an unanswered case come at the same time; either
+  # closes it lost.
+  [[ $(dispute_of "$id" resolution) =~ ^(deadline|bank)$ && $(dispute_of "$id" response.by 2>/dev/null || echo deadline) == deadline ]] ||
+    { echo "unanswered dispute on ${id}: $(dsp "http://localhost:18096/v1/disputes?payment_id=${id}")" >&2; exit 1; }
+done
+# 1912 + (1912 - 2000 - 1500) + (999 - 59 - 999 - 1500) = -1235
+wait_until "the debits and fees in the ledger" 10 balance_is -1235 0
+echo "ok: unanswered fraud disputes lost at the deadline: amount and a 15.00 fee debited"
+dsub_canceled() { [[ $(dsub_field status) == canceled && $(dsub_field end_reason) == dispute_lost ]]; }
+wait_until "the subscription canceled for the lost dispute" 15 dsub_canceled
+echo "ok: the lost dispute canceled the subscription (dispute_lost)"
+learned() {
+  python3 - "$(curl -fsS http://localhost:18092/v1/blocklist)" <<'PY'
+import json, sys
+entries = [e for e in json.loads(sys.argv[1])["entries"] if e["reason"].startswith("dispute_lost:")]
+kinds = sorted(e["kind"] for e in entries)
+sys.exit(0 if kinds == ["card", "card", "device"] and any(e["value"] == "dev_dsp_fraud" for e in entries) else 1)
+PY
+}
+wait_until "antifraud to block the cards and the device" 15 learned
+same_card=$(customer_pay m_dispute smoke-dsp-again "$(tokenize "$fraud_pan")" again@example.com dev_dsp_new)
+[[ $(field decline.code <<<"$same_card") == fraud_suspected && $(field risk.rules.0 <<<"$same_card") == blocklist ]] ||
+  { echo "the charged-back card under a new token: $same_card" >&2; exit 1; }
+same_device=$(customer_pay m_dispute smoke-dsp-device "$(tokenize "$(sim_pan 00 42)")" other@example.com dev_dsp_fraud)
+[[ $(field decline.code <<<"$same_device") == fraud_suspected ]] ||
+  { echo "a new card from the charged-back device: $same_device" >&2; exit 1; }
+echo "ok: antifraud learned from the lost fraud disputes: the card (any token) and the device are declined"
+
+wd_pay=$(dispute_pay smoke-dsp-wd 4242424242424242 dev_dsp_wd)
+wd_id=$(field id <<<"$wd_pay")
+wd_case=$(chargeback "$wd_pay" general won 2m)
+wait_until "the dispute to be withdrawn waiting" 30 dispute_is "$wd_id" needs_response frozen
+curl -fsS -X POST "http://localhost:18089/v1/test/chargebacks/${wd_case}/withdraw"
+wait_until "the withdrawn dispute released" 30 dispute_is "$wd_id" withdrawn released
+wait_until "the reserve back to zero" 10 balance_is $((-1235 + 1912)) 0
+echo "ok: a withdrawn chargeback released the frozen funds"
+
+# Crash: ledger is down while the freeze runs, then a disputes replica dies; the freeze still
+# happens exactly once.
+"${compose[@]}" stop ledger-1 >/dev/null 2>&1
+cr_pay=$(dispute_pay smoke-dsp-crash 4242424242424242 dev_dsp_crash)
+cr_id=$(field id <<<"$cr_pay")
+chargeback "$cr_pay" general won 2m >/dev/null
+freeze_retrying() {
+  local id
+  id=$(dispute_of "$cr_id" id) || return 1
+  [[ -n "$id" ]] || return 1
+  python3 - "$(dsp "http://localhost:18096/v1/disputes/${id}")" <<'PY'
+import json, sys
+steps = {s["step"]: s for s in json.loads(sys.argv[1])["steps"]}
+sys.exit(0 if "freeze" in steps and steps["freeze"]["status"] == "pending" and steps["freeze"]["attempts"] >= 2 else 1)
+PY
+}
+wait_until "the freeze step retrying while ledger is down" 40 freeze_retrying
+"${compose[@]}" kill disputes-1 >/dev/null 2>&1
+"${compose[@]}" start ledger-1 >/dev/null 2>&1
+wait_ready 18083
+dispute_of_2() { [[ $(curl -sS -H 'X-Merchant-Id: m_dispute' "http://localhost:18097/v1/disputes?payment_id=${cr_id}" | field disputes.0.status 2>/dev/null) == needs_response ]]; }
+wait_until "the surviving replica to finish the freeze" 90 dispute_of_2
+freezes=$("${compose[@]}" exec -T postgres psql -U payflow -d ledger -Atc \
+  "select count(*) from postings where kind = 'dispute_freeze' and payment_id = '${cr_id}'")
+[[ "$freezes" == 1 ]] || { echo "${freezes} freeze postings after the crash" >&2; exit 1; }
+"${compose[@]}" start disputes-1 >/dev/null 2>&1
+wait_ready 18096
+echo "ok: ledger down and a disputes replica killed mid-saga: the freeze posted exactly once"
+
+off=$("${compose[@]}" exec -T postgres psql -U payflow -d ledger -Atc \
+  "select count(*) from (select currency from entries group by currency having sum(amount_minor) <> 0) x")
+[[ "$off" == 0 ]] || { echo "ledger does not sum to zero in ${off} currencies" >&2; exit 1; }
+echo "ok: the ledger sums to zero per currency after every dispute path"
+dispute_webhooks() {
+  python3 - "$(curl -fsS 'http://localhost:18091/v1/received?endpoint=m_dispute')" <<'PY'
+import json, sys
+received = json.loads(sys.argv[1])["received"]
+types = {r["type"] for r in received if r["answered_status"] == 200}
+sys.exit(0 if {"dispute.opened", "dispute.won", "dispute.lost"} <= types and all(r["signature_valid"] for r in received) else 1)
+PY
+}
+wait_until "signed dispute webhooks" 20 dispute_webhooks
+echo "ok: merchant-sim received dispute.opened, dispute.won and dispute.lost with valid signatures"
+
 # Stage 5: card numbers live only in vault. Every PAN used above and by trafficgen (published
 # test cards and the simulator range) is looked for in every other service's database, every
 # Kafka topic and every container's log, and in vault's database too, which holds only ciphertext.
 # The look-arounds keep a hex run inside a ciphertext from matching by chance.
 pan_regex='(?<![0-9a-fA-F])(999999[0-9]{10}|4242424242424242|4000000000009995|4000000000000002|4000000000009979)(?![0-9a-fA-F])'
 pan_hits() { grep -cP "$pan_regex" || true; }
-for db in payments billing antifraud ledger webhooks vault; do
+for db in payments billing antifraud ledger webhooks vault disputes; do
   hits=$("${compose[@]}" exec -T postgres pg_dump -U payflow -d "$db" --data-only | pan_hits)
   [[ "$hits" == 0 ]] || { echo "${hits} lines with a card number in the ${db} database" >&2; exit 1; }
 done

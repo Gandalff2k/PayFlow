@@ -329,3 +329,49 @@ func TestRetryCountsFromTheDecline(t *testing.T) {
 		t.Fatalf("next retry at %v, want %v", s.NextRenewalAt, want)
 	}
 }
+
+func TestLostDisputeCancelsTheSubscription(t *testing.T) {
+	e := setup(t)
+	id := e.subscription("tok_ok")
+	renewal := e.pendingRenewal(id, 1, 1)
+	e.deliver(captured(renewal))
+	if s := e.get(id); s.Status != domain.StatusActive {
+		t.Fatalf("before the dispute: %s", s.Status)
+	}
+	lost := contracts.DisputeLost{DisputeID: uuid.New(), PaymentID: uuid.New(), MerchantID: "m_b", Amount: money.New(999, money.USD),
+		Fee: money.New(1500, money.USD), Resolution: contracts.ResolutionDeadline, SubscriptionID: &id}
+	raw, _ := json.Marshal(lost)
+	value, _ := json.Marshal(contracts.Envelope{EventID: uuid.New(), Type: contracts.TypeDisputeLost, SchemaVersion: 1, Data: raw})
+	if out := e.redeliver(value); out != kafka.Applied {
+		t.Fatalf("first delivery: %s", out)
+	}
+	if out := e.redeliver(value); out != kafka.Duplicate {
+		t.Fatalf("redelivery: %s", out)
+	}
+	s := e.get(id)
+	if s.Status != domain.StatusCanceled || s.EndReason != domain.ReasonDisputeLost {
+		t.Fatalf("after the dispute: %s %s", s.Status, s.EndReason)
+	}
+	var tasks int
+	_ = e.pool.QueryRow(t.Context(), `SELECT count(*) FROM scheduled_tasks WHERE key = $1`, id.String()).Scan(&tasks)
+	if tasks != 0 {
+		t.Fatalf("renewal still scheduled after cancel: %d", tasks)
+	}
+	// A second lost dispute on the same subscription changes nothing.
+	if _, out := e.deliver(contracts.TypeDisputeLost, contracts.DisputeLost{DisputeID: uuid.New(), PaymentID: uuid.New(), Amount: money.New(1, money.USD), Fee: money.New(0, money.USD), SubscriptionID: &id}); out != kafka.Applied {
+		t.Fatalf("second dispute: %s", out)
+	}
+	if got := e.outboxTypes(id); got[len(got)-1] != contracts.TypeSubscriptionCanceled || count(got, contracts.TypeSubscriptionCanceled) != 1 {
+		t.Fatalf("events %v", got)
+	}
+}
+
+func count(xs []string, x string) int {
+	n := 0
+	for _, v := range xs {
+		if v == x {
+			n++
+		}
+	}
+	return n
+}

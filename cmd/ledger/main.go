@@ -47,7 +47,7 @@ func initLedger(ctx context.Context, env platform.Env) (platform.Components, err
 	return platform.Components{
 		Checks:  []httpx.Check{db.Check(pool)},
 		Workers: []platform.Worker{{Name: "payments-events-consumer", Run: c.Run}},
-		Routes:  httpapi.Handler{Pool: pool, Log: env.Log}.Routes,
+		Routes:  httpapi.New(pool, env.Log, env.Registry).Routes,
 		Close:   pool.Close,
 	}, nil
 }

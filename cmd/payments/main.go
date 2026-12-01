@@ -9,6 +9,7 @@ import (
 	"github.com/Gandalff2k/PayFlow/internal/contracts"
 	"github.com/Gandalff2k/PayFlow/internal/payments/app"
 	"github.com/Gandalff2k/PayFlow/internal/payments/bank"
+	"github.com/Gandalff2k/PayFlow/internal/payments/disputes"
 	"github.com/Gandalff2k/PayFlow/internal/payments/domain"
 	"github.com/Gandalff2k/PayFlow/internal/payments/httpapi"
 	"github.com/Gandalff2k/PayFlow/internal/payments/renewals"
@@ -168,12 +169,29 @@ func initPayments(ctx context.Context, env platform.Env) (platform.Components, e
 		pool.Close()
 		return platform.Components{}, err
 	}
+	disputeConsumer, err := kafka.NewConsumer(kafka.ConsumerConfig{
+		Brokers: cfg.kafkaBrokers,
+		Group:   disputes.Name,
+		Topics:  map[string]string{contracts.TopicDisputesEvents: contracts.TopicDisputesEvents + ".dlq." + disputes.Name},
+		// A dispute.opened parked in the DLQ lets a refund of a charged-back payment through, so
+		// a transient failure (a database blip, a version conflict) is retried for over a minute.
+		MaxAttempts:    kafka.AttemptsToOutlast(time.Minute, 200*time.Millisecond),
+		BaseBackoff:    200 * time.Millisecond,
+		HandlerTimeout: 10 * time.Second,
+	}, disputes.Handler{Payments: svc}.Handle, env.Log, env.Registry)
+	if err != nil {
+		_ = antifraud.Close()
+		producer.Close()
+		pool.Close()
+		return platform.Components{}, err
+	}
 
 	return platform.Components{
 		Checks: []httpx.Check{db.Check(pool)},
 		Workers: []platform.Worker{
 			{Name: "outbox-relay", Run: relay.Run},
 			{Name: "renewals-consumer", Run: renewalConsumer.Run},
+			{Name: "disputes-consumer", Run: disputeConsumer.Run},
 			{Name: "bank-recovery", Run: recovery.Run},
 		},
 		Routes: api.Routes,

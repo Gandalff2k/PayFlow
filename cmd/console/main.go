@@ -23,6 +23,7 @@ func main() {
 				"antifraud":    config.String("ANTIFRAUD_URL", "http://localhost:18092"),
 				"trafficgen":   config.String("TRAFFICGEN_URL", "http://localhost:18094"),
 				"vault":        config.String("VAULT_URL", "http://localhost:18095"),
+				"disputes":     config.String("DISPUTES_URL", "http://localhost:18096"),
 			})
 			if err != nil {
 				return app.Components{}, err

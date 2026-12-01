@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
+	"strings"
 )
 
 var (
@@ -31,6 +33,16 @@ func ParseCurrency(code string) (Currency, error) {
 		return Currency{}, fmt.Errorf("%w: %q", ErrUnknownCurrency, code)
 	}
 	return Currency{code: code}, nil
+}
+
+// Currencies lists every supported currency, sorted by code.
+func Currencies() []Currency {
+	out := make([]Currency, 0, len(exponents))
+	for code := range exponents {
+		out = append(out, Currency{code: code})
+	}
+	slices.SortFunc(out, func(a, b Currency) int { return strings.Compare(a.code, b.code) })
+	return out
 }
 
 func MustCurrency(code string) Currency {

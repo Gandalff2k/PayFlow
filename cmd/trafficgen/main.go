@@ -30,6 +30,7 @@ func main() {
 			}, []trafficgen.Scenario{
 				trafficgen.NewLegit(seed),
 				trafficgen.NewCardTesting(seed),
+				trafficgen.NewStolenCards(seed),
 			}, env.Log, env.Registry)
 			return app.Components{
 				Workers: []app.Worker{{Name: "traffic", Run: runner.Run}},

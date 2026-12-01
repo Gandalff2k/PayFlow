@@ -46,9 +46,12 @@ func initBilling(ctx context.Context, env platform.Env) (platform.Components, er
 	}
 	svc := app.NewService(pool, domain.RetryPolicy(retries), env.Registry)
 	outcomes, err := kafka.NewConsumer(kafka.ConsumerConfig{
-		Brokers:        brokers,
-		Group:          consumer.Name,
-		Topics:         map[string]string{contracts.TopicPaymentsEvents: contracts.TopicPaymentsEvents + ".dlq." + consumer.Name},
+		Brokers: brokers,
+		Group:   consumer.Name,
+		Topics: map[string]string{
+			contracts.TopicPaymentsEvents: contracts.TopicPaymentsEvents + ".dlq." + consumer.Name,
+			contracts.TopicDisputesEvents: contracts.TopicDisputesEvents + ".dlq." + consumer.Name,
+		},
 		MaxAttempts:    5,
 		BaseBackoff:    200 * time.Millisecond,
 		HandlerTimeout: 10 * time.Second,

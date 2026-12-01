@@ -49,6 +49,9 @@ func (h *Handler) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/payments/{id}/refunds", h.createRefund)
 	mux.HandleFunc("GET /v1/payments/{id}", h.getPayment)
 	mux.HandleFunc("GET /v1/payments", h.listPayments)
+	// Not merchant-scoped: for services inside the platform (disputes finds a chargeback's
+	// merchant here). The edge must not expose /internal/.
+	mux.HandleFunc("GET /internal/v1/payments/{id}", h.getPaymentInternal)
 }
 
 type amountJSON struct {
@@ -169,6 +172,25 @@ func (h *Handler) getPayment(w http.ResponseWriter, r *http.Request) {
 	}
 	logging.SetCorrelationID(r.Context(), id.String())
 	payment, found, err := h.svc.Get(r.Context(), merchantID, id)
+	if err != nil {
+		h.fail(w, r, endpoint, err)
+		return
+	}
+	if !found {
+		h.write(w, endpoint, app.ErrorResponse(http.StatusNotFound, "payment_not_found", "payment not found", nil))
+		return
+	}
+	h.writeJSON(w, endpoint, payment)
+}
+
+func (h *Handler) getPaymentInternal(w http.ResponseWriter, r *http.Request) {
+	const endpoint = "get_payment_internal"
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		h.write(w, endpoint, app.ErrorResponse(http.StatusNotFound, "payment_not_found", "payment not found", nil))
+		return
+	}
+	payment, found, err := h.svc.GetInternal(r.Context(), id)
 	if err != nil {
 		h.fail(w, r, endpoint, err)
 		return

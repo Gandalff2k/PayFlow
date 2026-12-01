@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strings"
 	"time"
@@ -28,7 +29,16 @@ func main() {
 			if err != nil {
 				return app.Components{}, err
 			}
-			sim := banksim.New(banksim.Config{Banks: banks, Latency: latency, SlowDelay: slow, Profiles: profiles}, env.Registry)
+			chargebackDelay, err1 := config.Duration("CHARGEBACK_DELAY", 24*time.Hour)
+			respondWithin, err2 := config.Duration("CHARGEBACK_RESPOND_WITHIN", 168*time.Hour)
+			decisionDelay, err3 := config.Duration("DISPUTE_DECISION_DELAY", 72*time.Hour)
+			if err := errors.Join(err1, err2, err3); err != nil {
+				return app.Components{}, err
+			}
+			sim := banksim.New(banksim.Config{
+				Banks: banks, Latency: latency, SlowDelay: slow, Profiles: profiles,
+				ChargebackDelay: chargebackDelay, RespondWithin: respondWithin, DecisionDelay: decisionDelay,
+			}, env.Registry)
 			return app.Components{Routes: sim.Routes}, nil
 		},
 	})

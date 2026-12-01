@@ -91,7 +91,17 @@ type RecordRefundResult struct {
 	FailureCode string
 }
 
+// RecordDispute is a dispute's state as disputes announced it: Outcome is DisputeOpen for
+// dispute.opened, won or lost for the outcome. Repeats change nothing, and an outcome for a
+// dispute not seen yet records both, so redelivery and order do not matter.
+type RecordDispute struct {
+	DisputeID uuid.UUID
+	Amount    money.Amount
+	Outcome   DisputeStatus
+}
+
 func (Create) commandName() string             { return "Create" }
+func (RecordDispute) commandName() string      { return "RecordDispute" }
 func (RecordApproval) commandName() string     { return "RecordApproval" }
 func (RecordDecline) commandName() string      { return "RecordDecline" }
 func (RecordTimeout) commandName() string      { return "RecordTimeout" }
@@ -139,6 +149,8 @@ func Decide(p Payment, cmd Command) ([]Event, error) {
 		return decideStartRefund(p, c)
 	case RecordRefundResult:
 		return decideRefundResult(p, c)
+	case RecordDispute:
+		return decideDispute(p, c)
 	default:
 		return nil, fmt.Errorf("%w: unknown command %T", ErrInvalidTransition, cmd)
 	}
@@ -218,12 +230,19 @@ func decideStartRefund(p Payment, c StartRefund) ([]Event, error) {
 	if p.Status != StatusCaptured && p.Status != StatusPartiallyRefunded {
 		return nil, fmt.Errorf("%w: status %s", ErrNotRefundable, p.Status)
 	}
+	// The bank already took the money back for the customer; a refund now would pay them twice.
+	if p.HasOpenDispute() {
+		return nil, ErrPaymentDisputed
+	}
 	if pending, ok := p.PendingRefund(); ok {
 		return nil, fmt.Errorf("%w: %s", ErrRefundInProgress, pending.ID)
 	}
 	remaining, err := p.Refundable()
 	if err != nil {
 		return nil, err
+	}
+	if !remaining.IsPositive() {
+		return nil, fmt.Errorf("%w: nothing left after refunds and lost disputes", ErrNotRefundable)
 	}
 	amount := remaining
 	if c.Amount != nil {
@@ -240,6 +259,27 @@ func decideStartRefund(p Payment, c StartRefund) ([]Event, error) {
 		return nil, fmt.Errorf("%w: %s requested, %s left", ErrRefundExceedsCaptured, amount, remaining)
 	}
 	return []Event{RefundStarted{RefundID: c.RefundID, Amount: amount, Reason: c.Reason}}, nil
+}
+
+func decideDispute(p Payment, c RecordDispute) ([]Event, error) {
+	if p.Status == StatusProcessing || p.Status == StatusDeclined {
+		return nil, fmt.Errorf("%w: dispute on a %s payment", ErrInvalidTransition, p.Status)
+	}
+	if c.Outcome != DisputeOpen && c.Outcome != DisputeWon && c.Outcome != DisputeLost {
+		return nil, fmt.Errorf("%w: dispute outcome %q", ErrInvalidTransition, c.Outcome)
+	}
+	if c.Amount.Currency != p.Amount.Currency || !c.Amount.IsPositive() {
+		return nil, fmt.Errorf("%w: dispute amount %s on a %s payment", ErrInvalidAmount, c.Amount, p.Amount.Currency)
+	}
+	var events []Event
+	known, found := p.Dispute(c.DisputeID)
+	if !found {
+		events = append(events, DisputeOpened{DisputeID: c.DisputeID, Amount: c.Amount})
+	}
+	if c.Outcome != DisputeOpen && (!found || known.Status == DisputeOpen) {
+		events = append(events, DisputeClosed{DisputeID: c.DisputeID, Outcome: c.Outcome})
+	}
+	return events, nil
 }
 
 func decideRefundResult(p Payment, c RecordRefundResult) ([]Event, error) {
@@ -368,6 +408,15 @@ func Apply(p Payment, e Event) Payment {
 			r.Status = RefundStatusFailed
 			r.FailureCode = ev.Code
 		})
+	case DisputeOpened:
+		p.Disputes = append(slices.Clone(p.Disputes), Dispute{ID: ev.DisputeID, Amount: ev.Amount, Status: DisputeOpen})
+	case DisputeClosed:
+		p.Disputes = slices.Clone(p.Disputes)
+		for i := range p.Disputes {
+			if p.Disputes[i].ID == ev.DisputeID {
+				p.Disputes[i].Status = ev.Outcome
+			}
+		}
 	}
 	return p
 }

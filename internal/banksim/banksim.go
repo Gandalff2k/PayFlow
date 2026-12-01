@@ -28,6 +28,11 @@ type Config struct {
 	// Profiles: per bank, a share of otherwise approved charges for unscripted approving cards
 	// (4242…, simulator range 00) that this bank declines with its own code.
 	Profiles map[string]Profile
+	// Chargebacks: how long after an approval a range 06/07 card is disputed, how long the
+	// merchant has to answer, and how long the bank takes to decide a contested case.
+	ChargebackDelay time.Duration
+	RespondWithin   time.Duration
+	DecisionDelay   time.Duration
 }
 
 type Profile struct {
@@ -57,6 +62,8 @@ type ChargeRequest struct {
 	AttemptID string       `json:"attempt_id"`
 	Card      Card         `json:"card"`
 	Amount    money.Amount `json:"amount"`
+	// Reference is the merchant's own id for the payment; chargeback notices echo it.
+	Reference string `json:"reference,omitempty"`
 }
 
 type Card struct {
@@ -90,17 +97,25 @@ const (
 )
 
 type charge struct {
-	pan      string
-	result   ChargeResponse
-	readyAt  time.Time
-	reversed bool
-	requests int
+	pan       string
+	reference string
+	result    ChargeResponse
+	readyAt   time.Time
+	reversed  bool
+	requests  int
 }
 
 type capture struct {
 	amount   money.Amount
 	refunded int64
+	// disputed is what chargebacks took back and still hold: open cases and lost ones. A won or
+	// withdrawn case gives its amount back.
+	disputed int64
 }
+
+// refundable is what the merchant may still give back: a refund of money a chargeback already
+// returned to the customer would pay them twice.
+func (c *capture) refundable() int64 { return c.amount.Minor - c.refunded - c.disputed }
 
 type bank struct {
 	name     string
@@ -108,6 +123,8 @@ type bank struct {
 	charges  map[string]*charge
 	refunds  map[string]RefundResponse
 	captures map[string]*capture
+	cases    map[string]*chargebackCase
+	notices  []Notice
 }
 
 type Server struct {
@@ -115,9 +132,12 @@ type Server struct {
 	now      func() time.Time
 	requests *prometheus.CounterVec
 
+	epoch string
+
 	mu      sync.Mutex
 	scripts map[string][]string
 	banks   map[string]*bank
+	planned []plannedChargeback
 }
 
 func New(cfg Config, reg prometheus.Registerer) *Server {
@@ -131,11 +151,15 @@ func New(cfg Config, reg prometheus.Registerer) *Server {
 			Name: "bank_sim_requests_total",
 			Help: "Requests to the simulated banks by bank, operation and result status.",
 		}, []string{"bank", "operation", "status"}),
+		epoch:   uuid.NewString(),
 		scripts: map[string][]string{},
 		banks:   map[string]*bank{},
 	}
 	for _, name := range cfg.Banks {
-		s.banks[name] = &bank{name: name, mode: ModeNormal, charges: map[string]*charge{}, refunds: map[string]RefundResponse{}, captures: map[string]*capture{}}
+		s.banks[name] = &bank{
+			name: name, mode: ModeNormal, charges: map[string]*charge{}, refunds: map[string]RefundResponse{},
+			captures: map[string]*capture{}, cases: map[string]*chargebackCase{},
+		}
 	}
 	reg.MustRegister(s.requests)
 	return s
@@ -151,6 +175,7 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/test/cards/charges", s.cardCharges)
 	mux.HandleFunc("GET /v1/test/banks", s.listBanks)
 	mux.HandleFunc("PUT /v1/test/banks/{bank}/mode", s.setMode)
+	s.chargebackRoutes(mux)
 }
 
 // Published test PANs.
@@ -169,6 +194,8 @@ var rangeOutcomes = map[string]string{
 	"03": "stolen_card",
 	"04": "slow",
 	"05": "processing_error",
+	"06": "approved", // then a fraudulent chargeback, lost when contested
+	"07": "approved", // then a product_not_received chargeback, won when contested
 }
 
 var scriptOutcomes = map[string]bool{
@@ -239,7 +266,7 @@ func (s *Server) charge(w http.ResponseWriter, r *http.Request) {
 
 // newCharge runs under s.mu. lost means the request never reached the bank.
 func (s *Server) newCharge(b *bank, req ChargeRequest) (*charge, bool) {
-	c := &charge{pan: req.Card.PAN, readyAt: s.now()}
+	c := &charge{pan: req.Card.PAN, reference: req.Reference, readyAt: s.now()}
 	if b.mode == ModeDown {
 		// The bank fails before reaching the issuer, so the card's script is not used.
 		c.result = ChargeResponse{Status: "declined", DeclineCode: "processing_error"}
@@ -259,6 +286,7 @@ func (s *Server) newCharge(b *bank, req ChargeRequest) (*charge, bool) {
 	case "approved", "slow":
 		c.result = ChargeResponse{Status: "approved", BankRef: "br_" + uuid.NewString()}
 		b.captures[c.result.BankRef] = &capture{amount: req.Amount}
+		s.planChargeback(b, req.AttemptID, c)
 	default:
 		c.result = ChargeResponse{Status: "declined", DeclineCode: outcome}
 	}
@@ -395,6 +423,9 @@ func decideRefund(b *bank, req RefundRequest) RefundResponse {
 	if !ok || !req.Amount.IsPositive() || req.Amount.Currency != c.amount.Currency ||
 		req.Amount.Minor > c.amount.Minor-c.refunded {
 		return RefundResponse{Status: "failed", FailureCode: "invalid_refund"}
+	}
+	if req.Amount.Minor > c.refundable() {
+		return RefundResponse{Status: "failed", FailureCode: "charged_back"}
 	}
 	c.refunded += req.Amount.Minor
 	return RefundResponse{Status: "completed", BankRef: "rf_" + uuid.NewString()}

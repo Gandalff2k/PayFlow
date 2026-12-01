@@ -69,6 +69,7 @@ type PaymentJSON struct {
 	SubscriptionID *uuid.UUID      `json:"subscription_id,omitempty"`
 	RenewalID      *uuid.UUID      `json:"renewal_id,omitempty"`
 	Attempts       []AttemptJSON   `json:"attempts"`
+	Disputes       []DisputeJSON   `json:"disputes,omitempty"`
 	Refunds        []RefundJSON    `json:"refunds"`
 	CreatedAt      time.Time       `json:"created_at"`
 	UpdatedAt      time.Time       `json:"updated_at"`
@@ -119,7 +120,16 @@ func (s snapshot) paymentJSON() PaymentJSON {
 	for _, r := range p.Refunds {
 		out.Refunds = append(out.Refunds, s.refundJSON(r))
 	}
+	for _, d := range p.Disputes {
+		out.Disputes = append(out.Disputes, DisputeJSON{ID: d.ID, Status: d.Status, Amount: d.Amount})
+	}
 	return out
+}
+
+type DisputeJSON struct {
+	ID     uuid.UUID            `json:"id"`
+	Status domain.DisputeStatus `json:"status"`
+	Amount money.Amount         `json:"amount"`
 }
 
 func (s snapshot) refundJSON(r domain.Refund) RefundJSON {

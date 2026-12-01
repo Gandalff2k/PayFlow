@@ -359,6 +359,12 @@ func TestInvariantsProperty(t *testing.T) {
 				return
 			}
 			for _, e := range events {
+				if started, ok := e.(RefundStarted); ok {
+					left, _ := p.Refundable()
+					if p.HasOpenDispute() || started.Amount.Minor > left.Minor {
+						t.Fatalf("refund of %d started with %d left and disputes %+v", started.Amount.Minor, left.Minor, p.Disputes)
+					}
+				}
 				p = Apply(p, e)
 				history = append(history, e)
 			}
@@ -383,7 +389,7 @@ func TestInvariantsProperty(t *testing.T) {
 			if len(p.Attempts) > 0 && rapid.IntRange(0, 4).Draw(t, "stale") == 0 {
 				id = rapid.SampledFrom(p.Attempts).Draw(t, "older").ID
 			}
-			switch rapid.IntRange(0, 8).Draw(t, "cmd") {
+			switch rapid.IntRange(0, 10).Draw(t, "cmd") {
 			case 0:
 				apply(RecordApproval{AttemptID: id, BankRef: "r", Pricing: pricing})
 			case 1:
@@ -409,9 +415,21 @@ func TestInvariantsProperty(t *testing.T) {
 				if r, ok := p.PendingRefund(); ok {
 					apply(RecordRefundResult{RefundID: r.ID, Completed: rapid.Bool().Draw(t, "completed")})
 				}
+			case 9, 10:
+				// The bank disputes at most what it still holds, as bank-sim does.
+				id := uuid.New()
+				if len(p.Disputes) > 0 && rapid.Bool().Draw(t, "known dispute") {
+					id = rapid.SampledFrom(p.Disputes).Draw(t, "dispute").ID
+				}
+				left, _ := p.Refundable()
+				if left.Minor > 0 {
+					outcome := rapid.SampledFrom([]DisputeStatus{DisputeOpen, DisputeWon, DisputeLost}).Draw(t, "outcome")
+					apply(RecordDispute{DisputeID: id, Amount: *amount(rapid.Int64Range(1, left.Minor).Draw(t, "disputed")), Outcome: outcome})
+				}
 			}
 			checkAttempts(t, p)
 			checkRefunds(t, p)
+			checkDisputes(t, p)
 			if !reflect.DeepEqual(Rebuild(history), p) {
 				t.Fatal("replaying history does not rebuild the state")
 			}
@@ -442,6 +460,16 @@ func checkAttempts(t *rapid.T, p Payment) {
 	}
 	if p.Status == StatusDeclined && p.Decline == nil {
 		t.Fatal("declined without a decline")
+	}
+}
+
+func checkDisputes(t *rapid.T, p Payment) {
+	seen := map[uuid.UUID]bool{}
+	for _, d := range p.Disputes {
+		if seen[d.ID] {
+			t.Fatalf("dispute %s recorded twice", d.ID)
+		}
+		seen[d.ID] = true
 	}
 }
 
@@ -520,5 +548,47 @@ func TestStage1StreamsRebuild(t *testing.T) {
 	}
 	if _, err := Decide(p, RecordInquiry{AttemptID: p.Attempt().ID, Result: "pending"}); err != nil {
 		t.Fatalf("a stage 1 timeout can be inquired: %v", err)
+	}
+}
+
+func TestDisputeBlocksRefundsAndALossReducesWhatIsLeft(t *testing.T) {
+	p := captured(t, 1000)
+	dispute := uuid.New()
+	events, err := Decide(p, RecordDispute{DisputeID: dispute, Amount: money.New(600, money.USD), Outcome: DisputeOpen})
+	if err != nil || len(events) != 1 {
+		t.Fatalf("open: %v %v", events, err)
+	}
+	p = Apply(p, events[0])
+	if again, _ := Decide(p, RecordDispute{DisputeID: dispute, Amount: money.New(600, money.USD), Outcome: DisputeOpen}); len(again) != 0 {
+		t.Fatalf("repeated open: %v", again)
+	}
+	if _, err = Decide(p, StartRefund{RefundID: uuid.New()}); !errors.Is(err, ErrPaymentDisputed) {
+		t.Fatalf("refund while disputed: %v", err)
+	}
+	lost, err := Decide(p, RecordDispute{DisputeID: dispute, Amount: money.New(600, money.USD), Outcome: DisputeLost})
+	if err != nil || len(lost) != 1 {
+		t.Fatalf("lost: %v %v", lost, err)
+	}
+	for _, e := range lost {
+		p = Apply(p, e)
+	}
+	if again, _ := Decide(p, RecordDispute{DisputeID: dispute, Amount: money.New(600, money.USD), Outcome: DisputeLost}); len(again) != 0 {
+		t.Fatalf("repeated lost: %v", again)
+	}
+	if _, err = Decide(p, StartRefund{RefundID: uuid.New(), Amount: amount(401)}); !errors.Is(err, ErrRefundExceedsCaptured) {
+		t.Fatalf("refund above what is left: %v", err)
+	}
+	refund, err := Decide(p, StartRefund{RefundID: uuid.New()})
+	if err != nil || refund[0].(RefundStarted).Amount.Minor != 400 {
+		t.Fatalf("refund of the rest: %v %v", refund, err)
+	}
+
+	// An outcome for a dispute payments has not seen yet records it opened and closed.
+	won, err := Decide(p, RecordDispute{DisputeID: uuid.New(), Amount: money.New(100, money.USD), Outcome: DisputeWon})
+	if err != nil || len(won) != 2 {
+		t.Fatalf("won without opened: %v %v", won, err)
+	}
+	if _, err := Decide(p, RecordDispute{DisputeID: uuid.New(), Amount: money.New(100, money.EUR), Outcome: DisputeOpen}); err == nil {
+		t.Fatal("dispute in another currency accepted")
 	}
 }

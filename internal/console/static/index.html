@@ -48,6 +48,7 @@
     <button data-tab="webhooks">Webhooks</button>
     <button data-tab="banks">Banks</button>
     <button data-tab="fraud">Fraud</button>
+    <button data-tab="disputes">Disputes</button>
   </nav>
   <div style="margin-left:auto; min-width:160px">
     <select id="merchant"><option>m_demo_1</option><option>m_demo_2</option><option>m_shop</option><option>m_shop_nofo</option><option>m_strict</option></select>
@@ -66,6 +67,8 @@
           <option value="4000000000009979">4000 0000 0000 9979 — stolen card (hard)</option>
           <option value="sim:04">simulator card — bank times out (202)</option>
           <option value="sim:00">simulator card — a new approving card each time</option>
+          <option value="sim:06">simulator card — approved, then a fraud chargeback (lost if contested)</option>
+          <option value="sim:07">simulator card — approved, then a "not received" chargeback (won if contested)</option>
           <option value="script:do_not_honor,approved">scripted: bank_a declines, bank_b approves (failover)</option>
           <option value="script:slow,approved">scripted: approves after the timeout (inquiry captures it)</option>
           <option value="script:lost,approved">scripted: lost, the bank never receives it (reversal)</option>
@@ -103,6 +106,14 @@
     </div>
     <button class="primary" id="refund">Refund</button>
     <pre id="refund-result" class="hidden"></pre>
+    <h3>Chargeback (bank-sim)</h3>
+    <div class="row">
+      <div><label>Reason</label><select id="cb-reason"><option>fraudulent</option><option>product_not_received</option><option>duplicate</option><option>subscription_canceled</option><option>general</option></select></div>
+      <div><label>If contested, the bank decides</label><select id="cb-outcome"><option>won</option><option>lost</option></select></div>
+      <div><label>Merchant must answer within</label><input id="cb-within" value="2m"></div>
+    </div>
+    <button class="primary" id="chargeback" style="background:var(--warn)">Open chargeback</button>
+    <pre id="chargeback-result" class="hidden"></pre>
     <h3>Timeline</h3>
     <ol class="timeline" id="timeline"></ol>
   </section>
@@ -132,6 +143,27 @@
     </div>
   </section>
 
+  <section id="tab-disputes" class="hidden">
+    <div class="card table-wrap">
+      <label><input type="checkbox" id="disputes-all"> All merchants (ops view, includes unmatched chargebacks)</label>
+      <table><thead><tr><th>Opened</th><th>Merchant</th><th>Status</th><th>Funds</th><th>Amount</th><th>Reason</th><th>Respond by</th><th>Payment</th></tr></thead>
+      <tbody id="disputes"></tbody></table>
+      <p class="muted">A chargeback from the bank's feed: disputes finds the payment, freezes the amount in the ledger and
+        waits for the merchant. Silence until "respond by" loses the dispute.</p>
+    </div>
+    <div class="card hidden" id="dispute-card">
+      <div id="dispute-detail"></div>
+      <label>Evidence</label><input id="dispute-evidence" value="Delivered to the customer, tracking 1Z999">
+      <button class="primary" id="dispute-contest">Contest</button>
+      <button class="primary" id="dispute-accept" style="background:var(--bad)">Accept</button>
+      <pre id="dispute-result" class="hidden"></pre>
+      <h3>Saga steps</h3>
+      <table><thead><tr><th>Step</th><th>Status</th><th>Attempts</th><th>Created</th><th>Done</th><th>Last error</th></tr></thead><tbody id="dispute-steps"></tbody></table>
+      <h3>Evidence collected</h3>
+      <pre id="dispute-evidence-json"></pre>
+    </div>
+  </section>
+
   <section id="tab-banks" class="card hidden">
     <table><thead><tr><th>Bank</th><th>Mode</th><th></th></tr></thead><tbody id="banks"></tbody></table>
     <p class="muted">down: every charge declines with processing_error, so payments fail over to the next bank.
@@ -139,8 +171,8 @@
   </section>
 
   <section id="tab-balances" class="card hidden">
-    <table><thead><tr><th>Currency</th><th>Available</th></tr></thead><tbody id="balances"></tbody></table>
-    <p class="muted">From the ledger: captured amounts minus fees and refunds. Fees are not returned on refunds.</p>
+    <table><thead><tr><th>Currency</th><th>Available</th><th>Reserved (open disputes)</th></tr></thead><tbody id="balances"></tbody></table>
+    <p class="muted">From the ledger: captured amounts minus fees, refunds and lost disputes with their fee. Fees are not returned on refunds.</p>
   </section>
   <section id="tab-subs" class="hidden">
     <div class="card">
@@ -165,6 +197,7 @@
             <option value="4242424242424242">4242 4242 4242 4242 — always approved</option>
             <option value="4000000000009995">4000 0000 0000 9995 — soft declines</option>
             <option value="4000000000009979">4000 0000 0000 9979 — hard decline</option>
+            <option value="sim:06">simulator card — paid, then a fraud chargeback (cancels on loss)</option>
           </select></div>
       </div>
       <button class="primary" id="create-sub">Subscribe</button>
@@ -237,6 +270,7 @@ function show(tab) {
   if (tab === "webhooks") { loadWebhooks(); timer = setInterval(loadWebhooks, 2000); }
   if (tab === "banks") loadBanks();
   if (tab === "fraud") { loadFraud(); timer = setInterval(loadFraud, 2000); }
+  if (tab === "disputes") { loadDisputes(); timer = setInterval(loadDisputes, 2000); }
 }
 for (const b of document.querySelectorAll("nav button")) b.onclick = () => show(b.dataset.tab);
 $("merchant").onchange = () => show("list");
@@ -324,7 +358,9 @@ async function loadDetail(id) {
       `<tr><td class="mono">${esc(a.id)}</td><td>${esc(a.bank)}</td><td class="s-${a.status === "approved" ? "captured" : a.status === "declined" || a.status === "reversed" ? "declined" : "pending"}">${esc(a.status)}</td>
       <td>${a.decline ? esc(a.decline.category + "/" + a.decline.code) : ""}</td><td>${esc(a.inquiries)}</td></tr>`).join("")}</table>
     ${p.refunds.length ? "<table><tr><th>Refund</th><th>Status</th><th>Amount</th></tr>" + p.refunds.map((r) =>
-      `<tr><td class="mono">${esc(r.id)}</td><td class="s-${esc(r.status)}">${esc(r.status)}</td><td>${esc(fmt(r.amount))}</td></tr>`).join("") + "</table>" : ""}`;
+      `<tr><td class="mono">${esc(r.id)}</td><td class="s-${esc(r.status)}">${esc(r.status)}</td><td>${esc(fmt(r.amount))}</td></tr>`).join("") + "</table>" : ""}
+    ${p.disputes ? "<table><tr><th>Dispute</th><th>Status</th><th>Amount</th></tr>" + p.disputes.map((d) =>
+      `<tr><td class="mono">${esc(d.id)}</td><td class="s-${d.status === "won" ? "captured" : d.status === "lost" ? "declined" : "pending"}">${esc(d.status)}</td><td>${esc(fmt(d.amount))}</td></tr>`).join("") + "</table>" : ""}`;
   $("timeline").innerHTML = p.timeline.map((e) => `
     <li><strong>${esc(e.version)}. ${esc(e.type)}</strong> <span class="muted">${esc(new Date(e.recorded_at).toLocaleTimeString())}</span>
     <pre>${esc(JSON.stringify(e.data, null, 2))}</pre></li>`).join("");
@@ -345,6 +381,70 @@ $("refund").onclick = async () => {
   $("refund-result").textContent = res.status + "\n" + JSON.stringify(res.body, null, 2);
   loadDetail(current);
 };
+
+$("chargeback").onclick = async () => {
+  if (!current) return;
+  const p = await api("/api/payments/v1/payments/" + current);
+  const approved = p.status === 200 && p.body.attempts.find((a) => a.status === "approved");
+  $("chargeback-result").classList.remove("hidden");
+  if (!approved) { $("chargeback-result").textContent = "Only a captured payment can be charged back."; return; }
+  const res = await api("/api/bank-sim/v1/test/chargebacks", { method: "POST", body: JSON.stringify({
+    bank: approved.bank, attempt_id: approved.id, reason: $("cb-reason").value,
+    outcome_if_contested: $("cb-outcome").value, respond_within: $("cb-within").value }) });
+  $("chargeback-result").textContent = res.status + "\n" + JSON.stringify(res.body, null, 2) +
+    (res.status === 201 ? "\nThe dispute appears on the Disputes tab within a few seconds." : "");
+};
+
+let currentDispute = null;
+let currentDisputeMerchant = "";
+const disputeClass = (s) => s === "won" || s === "withdrawn" ? "captured" : s === "lost" || s === "unmatched" ? "declined" : "pending";
+// An empty X-Merchant-Id asks disputes for its ops view of every merchant.
+const disputesScope = () => $("disputes-all").checked ? { headers: { "X-Merchant-Id": "" } } : {};
+
+async function loadDisputes() {
+  const res = await api("/api/disputes/v1/disputes?limit=50", disputesScope());
+  if (res.status !== 200) return;
+  $("disputes").innerHTML = res.body.disputes.map((d) => `
+    <tr class="click" data-id="${esc(d.id)}">
+      <td>${esc(time(d.created_at))}</td><td>${esc(d.merchant_id || "—")}</td>
+      <td class="s-${disputeClass(d.status)}">${esc(d.status)}${d.resolution ? " · " + esc(d.resolution) : ""}</td>
+      <td>${esc(d.funds)}</td><td>${esc(fmt(d.amount))}</td><td>${esc(d.reason)}${d.fraud ? " (fraud)" : ""}</td>
+      <td>${esc(time(d.respond_by))}</td><td class="mono">${esc(d.payment_id)}</td></tr>`).join("")
+    || `<tr><td colspan="8" class="muted">No disputes${$("disputes-all").checked ? "" : " for this merchant"}</td></tr>`;
+  for (const tr of document.querySelectorAll("#disputes tr.click")) tr.onclick = () => { currentDispute = tr.dataset.id; loadDispute(); };
+  if (currentDispute) loadDispute();
+}
+
+async function loadDispute() {
+  const res = await api("/api/disputes/v1/disputes/" + currentDispute, disputesScope());
+  if (res.status !== 200) return;
+  const d = res.body;
+  currentDisputeMerchant = d.merchant_id;
+  $("dispute-card").classList.remove("hidden");
+  $("dispute-detail").innerHTML = `<h2 class="s-${disputeClass(d.status)}">${esc(d.status)}${d.resolution ? " · " + esc(d.resolution) : ""} · ${esc(fmt(d.amount))}</h2>
+    <p class="mono">${esc(d.id)} · ${esc(d.bank)} case ${esc(d.case_id)}</p>
+    <p>Funds ${esc(d.funds)} · fee if lost ${esc(fmt(d.fee))} · respond by ${esc(new Date(d.respond_by).toLocaleString())}</p>
+    ${d.response ? `<p>Response: ${esc(d.response.action)} by ${esc(d.response.by)}${d.response.evidence ? " — " + esc(d.response.evidence.text) : ""}</p>` : ""}`;
+  $("dispute-steps").innerHTML = d.steps.map((s) => `
+    <tr><td>${esc(s.step)}</td><td class="s-${s.status === "done" ? "captured" : "pending"}">${esc(s.status)}</td><td>${esc(s.attempts)}</td>
+    <td>${esc(time(s.created_at))}</td><td>${esc(time(s.done_at))}</td><td class="muted">${esc(s.last_error || "")}</td></tr>`).join("");
+  $("dispute-evidence-json").textContent = d.evidence ? JSON.stringify(d.evidence, null, 2) : "not collected yet";
+}
+
+async function respondDispute(action) {
+  if (!currentDispute) return;
+  const body = { action };
+  if (action === "contest") body.evidence = { text: $("dispute-evidence").value };
+  // Answered as the dispute's own merchant, so it works from the ops view too.
+  const res = await api(`/api/disputes/v1/disputes/${currentDispute}/respond`,
+    { method: "POST", body: JSON.stringify(body), headers: { "X-Merchant-Id": currentDisputeMerchant } });
+  $("dispute-result").classList.remove("hidden");
+  $("dispute-result").textContent = res.status + (res.status === 200 ? " " + res.body.status : "\n" + JSON.stringify(res.body, null, 2));
+  loadDispute();
+}
+$("disputes-all").onchange = () => { currentDispute = null; $("dispute-card").classList.add("hidden"); loadDisputes(); };
+$("dispute-contest").onclick = () => respondDispute("contest");
+$("dispute-accept").onclick = () => respondDispute("accept");
 
 async function loadFraud() {
   const sc = await api("/api/trafficgen/v1/scenarios");
@@ -401,8 +501,9 @@ async function loadBalances() {
   const res = await api(`/api/ledger/v1/merchants/${merchant()}/balances`);
   if (res.status !== 200) return;
   $("balances").innerHTML = res.body.balances.length
-    ? res.body.balances.map((b) => `<tr><td>${esc(b.currency)}</td><td>${esc(fmt({ minor: b.available_minor, currency: b.currency }))}</td></tr>`).join("")
-    : `<tr><td colspan="2" class="muted">No postings yet</td></tr>`;
+    ? res.body.balances.map((b) => `<tr><td>${esc(b.currency)}</td><td>${esc(fmt({ minor: b.available_minor, currency: b.currency }))}</td>
+        <td>${esc(fmt({ minor: b.reserved_minor, currency: b.currency }))}</td></tr>`).join("")
+    : `<tr><td colspan="3" class="muted">No postings yet</td></tr>`;
 }
 
 const time = (t) => t ? new Date(t).toLocaleTimeString() : "—";

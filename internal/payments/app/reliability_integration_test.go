@@ -132,7 +132,7 @@ func TestLostChargeIsReversed(t *testing.T) {
 	}
 
 	// The original request reaches the bank after the reversal: nothing is charged.
-	late, err := e.clients["bank_a"].Charge(t.Context(), a.ID, card.Card{PAN: card.PAN(cardtest.PANFor("tok_lost"))}, usd(1000))
+	late, err := e.clients["bank_a"].Charge(t.Context(), a.ID, uuid.New(), card.Card{PAN: card.PAN(cardtest.PANFor("tok_lost"))}, usd(1000))
 	if err != nil || late.Approved || late.DeclineCode != "reversed" {
 		t.Fatalf("late original: %+v %v", late, err)
 	}
@@ -276,7 +276,7 @@ func TestRefundWithLostAnswerIsResent(t *testing.T) {
 // diesBeforeCall is a process killed after tx 1, before the bank call.
 type diesBeforeCall struct{ *bank.Client }
 
-func (diesBeforeCall) Charge(context.Context, uuid.UUID, card.Card, money.Amount) (bank.ChargeResult, error) {
+func (diesBeforeCall) Charge(context.Context, uuid.UUID, uuid.UUID, card.Card, money.Amount) (bank.ChargeResult, error) {
 	return bank.ChargeResult{}, errCrash
 }
 

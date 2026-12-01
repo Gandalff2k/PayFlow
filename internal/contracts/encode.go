@@ -19,10 +19,12 @@ type Message struct {
 	Headers map[string]string
 }
 
-// Event describes one integration event before encoding. The aggregate id is the Kafka key and
-// the correlation id: every event of one payment or subscription shares it.
+// Event describes one integration event before encoding. The aggregate id is the correlation id
+// and, unless Key is set, the Kafka key: every event of one payment or subscription shares it.
 type Event struct {
-	Topic        string
+	Topic string
+	// Key overrides the Kafka key when the topic is keyed by another aggregate (disputes by payment).
+	Key          string
 	Type         string
 	AggregateID  uuid.UUID
 	AggregateSeq int
@@ -50,8 +52,12 @@ func Encode(e Event) (Message, error) {
 	if err != nil {
 		return Message{}, fmt.Errorf("encode envelope: %w", err)
 	}
+	key := e.Key
+	if key == "" {
+		key = e.AggregateID.String()
+	}
 	return Message{
-		Topic: e.Topic, Key: e.AggregateID.String(), Payload: payload,
+		Topic: e.Topic, Key: key, Payload: payload,
 		Headers: map[string]string{
 			HeaderType:          e.Type,
 			HeaderSchemaVersion: strconv.Itoa(SchemaVersion),

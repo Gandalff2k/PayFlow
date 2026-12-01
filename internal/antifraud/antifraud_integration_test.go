@@ -4,6 +4,7 @@ package antifraud_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net"
@@ -15,12 +16,16 @@ import (
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/redis/go-redis/v9"
+	"github.com/twmb/franz-go/pkg/kgo"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/Gandalff2k/PayFlow/internal/antifraud"
+	"github.com/Gandalff2k/PayFlow/internal/contracts"
 	antifraudv1 "github.com/Gandalff2k/PayFlow/internal/gen/antifraud/v1"
 	"github.com/Gandalff2k/PayFlow/internal/platform/grpcx"
+	"github.com/Gandalff2k/PayFlow/internal/platform/kafka"
+	"github.com/Gandalff2k/PayFlow/internal/platform/money"
 	"github.com/Gandalff2k/PayFlow/internal/platform/testinfra"
 	"github.com/Gandalff2k/PayFlow/migrations"
 )
@@ -221,5 +226,57 @@ func TestInvalidRequest(t *testing.T) {
 	_, err := f.client.Check(t.Context(), &antifraudv1.CheckRequest{PaymentId: "nope"})
 	if err == nil {
 		t.Fatal("invalid payment id accepted")
+	}
+}
+
+func lostRecord(t *testing.T, eventID, paymentID uuid.UUID, fraud bool) *kgo.Record {
+	t.Helper()
+	data, _ := json.Marshal(contracts.DisputeLost{
+		DisputeID: uuid.New(), PaymentID: paymentID, MerchantID: "m_test", Amount: money.New(1000, money.USD),
+		Fee: money.New(1500, money.USD), Fraud: fraud, Resolution: contracts.ResolutionDeadline,
+	})
+	b, _ := json.Marshal(contracts.Envelope{EventID: eventID, Type: contracts.TypeDisputeLost, SchemaVersion: 1, AggregateID: uuid.New(), Data: data})
+	return &kgo.Record{Value: b}
+}
+
+func TestLostFraudDisputeBlocksCardAndDevice(t *testing.T) {
+	f := start(t, defaultLimits)
+	learner := antifraud.NewDisputeLearner(f.store, slog.New(slog.DiscardHandler), prometheus.NewRegistry())
+	device := "dev_" + uuid.NewString()
+	paid := uuid.New()
+	if r := f.check(t, paid, "tok_stolen", &antifraudv1.Customer{DeviceId: device, Ip: "10.9.9.9", Email: "x@example.com"}); r.GetDecision() != antifraudv1.Decision_DECISION_APPROVE {
+		t.Fatalf("first payment: %v", r)
+	}
+
+	event := uuid.New()
+	for i, want := range []kafka.Outcome{kafka.Applied, kafka.Duplicate} {
+		got, err := learner.Handle(t.Context(), lostRecord(t, event, paid, true))
+		if err != nil || got != want {
+			t.Fatalf("delivery %d: %s %v, want %s", i+1, got, err, want)
+		}
+	}
+	if got, err := learner.Handle(t.Context(), lostRecord(t, uuid.New(), paid, false)); err != nil || got != kafka.Ignored {
+		t.Fatalf("non-fraud dispute: %s %v", got, err)
+	}
+	if got, err := learner.Handle(t.Context(), lostRecord(t, uuid.New(), uuid.New(), true)); err != nil || got != kafka.Applied {
+		t.Fatalf("payment without a decision: %s %v", got, err)
+	}
+
+	list, err := f.store.Blocklist(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	kinds := map[string]string{}
+	for _, e := range list {
+		kinds[e.Kind] = e.Value
+	}
+	if kinds["card"] != "tok_stolen" || kinds["device"] != device || len(list) != 2 {
+		t.Fatalf("blocklist %+v: want the card and the device only", list)
+	}
+	if r := f.check(t, uuid.New(), "tok_stolen", &antifraudv1.Customer{DeviceId: "dev_other"}); !declined(r, antifraud.RuleBlocklist) {
+		t.Fatalf("same card, new device: %v", r)
+	}
+	if r := f.check(t, uuid.New(), "tok_new", &antifraudv1.Customer{DeviceId: device}); !declined(r, antifraud.RuleBlocklist) {
+		t.Fatalf("new card, same device: %v", r)
 	}
 }

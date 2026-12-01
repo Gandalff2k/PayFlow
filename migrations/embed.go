@@ -7,7 +7,7 @@ import (
 	"io/fs"
 )
 
-//go:embed payments/*.sql ledger/*.sql billing/*.sql webhooks/*.sql antifraud/*.sql vault/*.sql
+//go:embed payments/*.sql ledger/*.sql billing/*.sql webhooks/*.sql antifraud/*.sql vault/*.sql disputes/*.sql
 var files embed.FS
 
 func Payments() fs.FS  { return sub("payments") }
@@ -16,6 +16,7 @@ func Billing() fs.FS   { return sub("billing") }
 func Webhooks() fs.FS  { return sub("webhooks") }
 func Antifraud() fs.FS { return sub("antifraud") }
 func Vault() fs.FS     { return sub("vault") }
+func Disputes() fs.FS  { return sub("disputes") }
 
 func sub(dir string) fs.FS {
 	f, err := fs.Sub(files, dir)

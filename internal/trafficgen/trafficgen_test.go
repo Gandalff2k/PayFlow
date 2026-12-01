@@ -78,6 +78,32 @@ func TestCardTestingBursts(t *testing.T) {
 	}
 }
 
+func TestStolenCardsStayUnderTheVelocityLimitsAndReuseCards(t *testing.T) {
+	s := NewStolenCards(1)
+	perDevice := map[string]map[string]bool{}
+	payments := 0
+	for range stolenDevices * 8 {
+		p := s.Next()
+		payments++
+		if !cardnum.Valid(p.PAN) || p.PAN[6:8] != outcomeStolen || p.SavedCard {
+			t.Fatalf("payment %+v", p)
+		}
+		if perDevice[p.Customer.DeviceID] == nil {
+			perDevice[p.Customer.DeviceID] = map[string]bool{}
+		}
+		perDevice[p.Customer.DeviceID][p.PAN] = true
+	}
+	if len(perDevice) != stolenDevices {
+		t.Fatalf("%d devices, want %d", len(perDevice), stolenDevices)
+	}
+	for device, cards := range perDevice {
+		// 8 payments per device, every 4th a card used before: 6 distinct cards.
+		if len(cards) != 6 {
+			t.Fatalf("%s used %d distinct cards in 8 payments, want 6", device, len(cards))
+		}
+	}
+}
+
 func TestClassify(t *testing.T) {
 	cases := map[string]string{
 		Classify("captured", false):   OutcomeCaptured,

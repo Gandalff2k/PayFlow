@@ -191,6 +191,26 @@ func (s *Service) Cancel(ctx context.Context, merchantID string, id uuid.UUID) (
 	return resp, err
 }
 
+// CancelForDispute ends a subscription whose payment was lost in a dispute: the customer will
+// dispute the next renewal too. A subscription that already ended, or is unknown, is left alone.
+func (s *Service) CancelForDispute(ctx context.Context, tx pgx.Tx, id uuid.UUID, causation string) error {
+	row, err := lockForChange(ctx, tx, id)
+	if errors.Is(err, errNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	t, err := domain.Cancel(row.Subscription, domain.ReasonDisputeLost)
+	if errors.Is(err, domain.ErrFinal) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return s.commitTransition(ctx, tx, row.Subscription, t, causation)
+}
+
 func (s *Service) Get(ctx context.Context, merchantID string, id uuid.UUID) (SubscriptionJSON, bool, error) {
 	row, err := getSubscription(ctx, s.pool, merchantID, id)
 	if errors.Is(err, errNotFound) {

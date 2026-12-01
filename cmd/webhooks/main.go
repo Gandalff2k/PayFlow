@@ -46,6 +46,7 @@ func initWebhooks(ctx context.Context, env platform.Env) (platform.Components, e
 		Topics: map[string]string{
 			contracts.TopicPaymentsEvents: dlq(contracts.TopicPaymentsEvents),
 			contracts.TopicBillingEvents:  dlq(contracts.TopicBillingEvents),
+			contracts.TopicDisputesEvents: dlq(contracts.TopicDisputesEvents),
 		},
 		MaxAttempts:    5,
 		BaseBackoff:    200 * time.Millisecond,

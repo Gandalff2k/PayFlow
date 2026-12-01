@@ -17,6 +17,9 @@ scrape_configs:
   - job_name: antifraud
     static_configs:
       - targets: ["antifraud-1:8080", "antifraud-2:8080"]
+  - job_name: disputes
+    static_configs:
+      - targets: ["disputes-1:8080", "disputes-2:8080"]
   - job_name: vault
     static_configs:
       - targets: ["vault:8080"]

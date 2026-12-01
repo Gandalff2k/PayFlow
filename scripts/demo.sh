@@ -15,10 +15,13 @@ case "${1:-start}" in
     done
     rate legit "${LEGIT_RATE:-10}"
     rate card_testing "${CARD_TESTING_RATE:-2}"
+    # 20 devices at 0.08/s: each pays every 250 s, under the 3-cards-per-10-minutes device limit,
+    # so only the chargebacks (30 s later, lost at the 2-minute deadline) can stop them.
+    rate stolen_cards "${STOLEN_CARDS_RATE:-0.08}"
     cat <<MSG
-Traffic running: legit ${LEGIT_RATE:-10}/s, card_testing ${CARD_TESTING_RATE:-2}/s.
+Traffic running: legit ${LEGIT_RATE:-10}/s, card_testing ${CARD_TESTING_RATE:-2}/s, stolen_cards ${STOLEN_CARDS_RATE:-0.08}/s.
   Dashboard: http://localhost:13000/d/payflow-overview
-  Console:   http://localhost:18080 (merchant m_shop, tab Fraud)
+  Console:   http://localhost:18080 (merchant m_shop, tabs Fraud and Disputes)
   Kafka UI:  http://localhost:18090
 Stop the traffic with: make demo-stop
 MSG
@@ -26,6 +29,7 @@ MSG
   stop)
     rate legit 0
     rate card_testing 0
+    rate stolen_cards 0
     echo "Traffic stopped."
     ;;
   *)

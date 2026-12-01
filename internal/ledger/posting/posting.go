@@ -13,6 +13,9 @@ import (
 const (
 	KindPaymentCaptured = "payment_captured"
 	KindPaymentRefunded = "payment_refunded"
+	KindDisputeFreeze   = "dispute_freeze"
+	KindDisputeRelease  = "dispute_release"
+	KindDisputeDebit    = "dispute_debit"
 )
 
 var ErrUnbalanced = errors.New("posting does not balance")
@@ -33,6 +36,7 @@ type Posting struct {
 
 func BankReceivable(bank string) string        { return "bank_receivable:" + bank }
 func MerchantAvailable(merchant string) string { return "merchant_available:" + merchant }
+func MerchantReserved(merchant string) string  { return "merchant_reserved:" + merchant }
 
 const PlatformFees = "platform_fees"
 
@@ -43,7 +47,7 @@ func Captured(id, sourceEventID uuid.UUID, e contracts.PaymentCaptured) (Posting
 	if err != nil {
 		return Posting{}, fmt.Errorf("net of fee: %w", err)
 	}
-	return build(id, sourceEventID, KindPaymentCaptured, e.PaymentID,
+	return Build(id, sourceEventID, KindPaymentCaptured, e.PaymentID,
 		Entry{BankReceivable(e.Bank), e.Amount},
 		Entry{MerchantAvailable(e.MerchantID), negate(net)},
 		Entry{PlatformFees, negate(e.Fee)},
@@ -53,13 +57,49 @@ func Captured(id, sourceEventID uuid.UUID, e contracts.PaymentCaptured) (Posting
 // Refunded: the merchant gives back the full refunded amount (the fee is not returned) and the
 // bank's receivable shrinks by the same amount.
 func Refunded(id, sourceEventID uuid.UUID, e contracts.PaymentRefunded) (Posting, error) {
-	return build(id, sourceEventID, KindPaymentRefunded, e.PaymentID,
+	return Build(id, sourceEventID, KindPaymentRefunded, e.PaymentID,
 		Entry{MerchantAvailable(e.MerchantID), e.Amount},
 		Entry{BankReceivable(e.Bank), negate(e.Amount)},
 	)
 }
 
-func build(id, sourceEventID uuid.UUID, kind string, paymentID uuid.UUID, entries ...Entry) (Posting, error) {
+// Dispute postings have ids derived from the dispute: one freeze, and one settlement that is
+// either the release or the debit. The unique primary key is what allows only one of each.
+func DisputeFreezeID(disputeID uuid.UUID) uuid.UUID { return uuid.NewSHA1(disputeID, []byte("freeze")) }
+func DisputeSettleID(disputeID uuid.UUID) uuid.UUID { return uuid.NewSHA1(disputeID, []byte("settle")) }
+
+// Freeze moves the disputed amount from what the merchant can be paid to a reserve.
+func Freeze(disputeID, paymentID uuid.UUID, merchant string, amount money.Amount) (Posting, error) {
+	id := DisputeFreezeID(disputeID)
+	return Build(id, id, KindDisputeFreeze, paymentID,
+		Entry{MerchantAvailable(merchant), amount},
+		Entry{MerchantReserved(merchant), negate(amount)},
+	)
+}
+
+// Release gives the reserve back to the merchant: the dispute was won or withdrawn.
+func Release(disputeID, paymentID uuid.UUID, merchant string, amount money.Amount) (Posting, error) {
+	id := DisputeSettleID(disputeID)
+	return Build(id, id, KindDisputeRelease, paymentID,
+		Entry{MerchantReserved(merchant), amount},
+		Entry{MerchantAvailable(merchant), negate(amount)},
+	)
+}
+
+// Debit: the bank took the amount back from what it owed us, the reserve covers it, and the
+// merchant pays the dispute fee to the platform.
+func Debit(disputeID, paymentID uuid.UUID, merchant, bank string, amount, fee money.Amount) (Posting, error) {
+	id := DisputeSettleID(disputeID)
+	return Build(id, id, KindDisputeDebit, paymentID,
+		Entry{MerchantReserved(merchant), amount},
+		Entry{BankReceivable(bank), negate(amount)},
+		Entry{MerchantAvailable(merchant), fee},
+		Entry{PlatformFees, negate(fee)},
+	)
+}
+
+// Build assembles a posting from non-zero entries and checks that it balances.
+func Build(id, sourceEventID uuid.UUID, kind string, paymentID uuid.UUID, entries ...Entry) (Posting, error) {
 	p := Posting{ID: id, SourceEventID: sourceEventID, Kind: kind, PaymentID: paymentID}
 	for _, e := range entries {
 		if e.Amount.Minor != 0 {

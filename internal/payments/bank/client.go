@@ -80,14 +80,15 @@ func NewClients(banks []Endpoint, timeout time.Duration, reg prometheus.Register
 	return out
 }
 
-func (c *Client) Charge(ctx context.Context, attemptID uuid.UUID, cd card.Card, amount money.Amount) (ChargeResult, error) {
+// paymentID goes as the charge reference, which the bank echoes in chargeback notices.
+func (c *Client) Charge(ctx context.Context, attemptID, paymentID uuid.UUID, cd card.Card, amount money.Amount) (ChargeResult, error) {
 	var resp struct {
 		Status      string `json:"status"`
 		DeclineCode string `json:"decline_code"`
 		BankRef     string `json:"bank_ref"`
 	}
 	err := c.post(ctx, "charge", "/v1/charges", map[string]any{
-		"attempt_id": attemptID, "amount": amount,
+		"attempt_id": attemptID, "amount": amount, "reference": paymentID,
 		"card": map[string]any{"pan": cd.PAN.Reveal(), "exp_month": cd.ExpMonth, "exp_year": cd.ExpYear},
 	}, &resp)
 	if err != nil {

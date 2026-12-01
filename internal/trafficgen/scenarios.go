@@ -39,6 +39,8 @@ const (
 	outcomeApproved          = "00"
 	outcomeInsufficientFunds = "01"
 	outcomeDoNotHonor        = "02"
+	// Approved, then charged back as fraud.
+	outcomeStolen = "06"
 	// Card testing serials start here, so they never meet a legit customer's card.
 	cardTestingSerials = 5_000_000
 )
@@ -149,6 +151,55 @@ func (c *CardTesting) Next() Payment {
 			Email:    fmt.Sprintf("buyer%d@mailinator.example", c.burst),
 			IP:       fmt.Sprintf("198.51.100.%d", c.burst%250+1),
 			DeviceID: fmt.Sprintf("dev_ct_%d", c.burst),
+		},
+	}
+}
+
+// StolenCards is a fraudster who already has working stolen cards and spends them slowly: a few
+// devices, each paying now and then, below the velocity limits, sometimes with a card it used
+// before. Velocity rules cannot see it; the cards are charged back later (simulator outcome 06,
+// a fraudulent chargeback), and once those disputes are lost antifraud blocks the card and the
+// device. Its captured payments per minute should fall once the first chargebacks are lost.
+type StolenCards struct {
+	rng  *rand.Rand
+	n    int
+	used [stolenDevices][]string
+}
+
+const (
+	stolenDevices = 20
+	// Every 4th payment of a device reuses one of its cards.
+	reuseEvery = 4
+	// Serials of stolen cards start here: apart from legit customers and card testing.
+	stolenSerials = 8_000_000
+)
+
+func NewStolenCards(seed uint64) *StolenCards {
+	return &StolenCards{rng: rand.New(rand.NewPCG(seed, 3))} //nolint:gosec // seeded on purpose, as in NewLegit
+}
+
+func (*StolenCards) Name() string  { return "stolen_cards" }
+func (*StolenCards) Label() string { return LabelFraud }
+
+func (s *StolenCards) Next() Payment {
+	device := s.n % stolenDevices
+	round := s.n / stolenDevices
+	s.n++
+	var card string
+	if used := s.used[device]; len(used) > 0 && round%reuseEvery == reuseEvery-1 {
+		card = used[s.rng.IntN(len(used))]
+	} else {
+		card = cardnum.SimulatorPAN(outcomeStolen, stolenSerials+s.n)
+		s.used[device] = append(s.used[device], card)
+	}
+	return Payment{
+		MerchantID:  MerchantShop,
+		AmountMinor: 2000 + s.rng.Int64N(18000),
+		PAN:         card,
+		Customer: Customer{
+			Email:    fmt.Sprintf("thief%02d@example.net", device),
+			IP:       fmt.Sprintf("100.64.0.%d", device+1),
+			DeviceID: fmt.Sprintf("dev_st_%02d", device),
 		},
 	}
 }

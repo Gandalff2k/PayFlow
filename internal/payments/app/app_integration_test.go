@@ -399,8 +399,8 @@ type crashingBank struct{ *bank.Client }
 
 var errCrash = errors.New("process died")
 
-func (c crashingBank) Charge(ctx context.Context, attemptID uuid.UUID, cd card.Card, amount money.Amount) (bank.ChargeResult, error) {
-	if _, err := c.Client.Charge(ctx, attemptID, cd, amount); err != nil {
+func (c crashingBank) Charge(ctx context.Context, attemptID, paymentID uuid.UUID, cd card.Card, amount money.Amount) (bank.ChargeResult, error) {
+	if _, err := c.Client.Charge(ctx, attemptID, paymentID, cd, amount); err != nil {
 		return bank.ChargeResult{}, err
 	}
 	return bank.ChargeResult{}, errCrash
@@ -591,5 +591,47 @@ func TestRefundOfProcessingPaymentIsRetryableWithSameKey(t *testing.T) {
 	}
 	if r := decode[app.RefundJSON](t, later); later.Status != http.StatusCreated || r.Status != domain.RefundStatusCompleted {
 		t.Fatalf("same key after capture: %d %s", later.Status, later.Body)
+	}
+}
+
+func TestOpenDisputeRefusesRefundsAndALossShrinksTheRest(t *testing.T) {
+	e := setup(t, 0)
+	svc := e.service(e.banks, 5*time.Second)
+	ctx := t.Context()
+	paid, err := svc.Charge(ctx, charge("pay", 1000, "tok_ok"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := decode[app.PaymentJSON](t, paid)
+	dispute := uuid.New()
+	record := func(outcome domain.DisputeStatus) {
+		t.Helper()
+		if recErr := svc.RecordDispute(ctx, p.ID, domain.RecordDispute{DisputeID: dispute, Amount: usd(700), Outcome: outcome}); recErr != nil {
+			t.Fatal(recErr)
+		}
+	}
+	record(domain.DisputeOpen)
+	record(domain.DisputeOpen) // redelivery
+
+	req := app.RefundRequest{MerchantID: "m_test", IdempotencyKey: "during", PaymentID: p.ID}
+	resp, err := svc.Refund(ctx, req)
+	if err != nil || resp.Status != http.StatusConflict || errorCode(t, resp) != "payment_disputed" {
+		t.Fatalf("refund during dispute: %v %d %s", err, resp.Status, resp.Body)
+	}
+	record(domain.DisputeLost)
+	// Same key again: the refusal was not stored, and now only 300 is left.
+	resp, err = svc.Refund(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := decode[app.RefundJSON](t, resp); r.Amount != usd(300) {
+		t.Fatalf("refund after a lost dispute: %d %s", resp.Status, resp.Body)
+	}
+	view, _, err := svc.Get(ctx, "m_test", p.ID)
+	if err != nil || len(view.Disputes) != 1 || view.Disputes[0].Status != domain.DisputeLost {
+		t.Fatalf("view disputes: %+v %v", view.Disputes, err)
+	}
+	if err := svc.RecordDispute(ctx, uuid.New(), domain.RecordDispute{DisputeID: uuid.New(), Amount: usd(1), Outcome: domain.DisputeOpen}); !errors.Is(err, app.ErrUnknownPayment) {
+		t.Fatalf("unknown payment: %v", err)
 	}
 }

@@ -52,6 +52,7 @@ const (
 	ReasonHardDecline      = "hard_decline"
 	ReasonRetriesExhausted = "retries_exhausted"
 	ReasonMerchant         = "merchant"
+	ReasonDisputeLost      = "dispute_lost"
 )
 
 var (

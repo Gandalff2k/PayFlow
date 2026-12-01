@@ -5,6 +5,7 @@ docs/diagrams/
 
 # Go
 /bin/
+/console
 *.test
 *.out
 coverage.*
