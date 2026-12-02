@@ -34,7 +34,7 @@ type Billing interface {
 type Ledger interface {
 	Freeze(ctx context.Context, disputeID, paymentID uuid.UUID, merchantID string, amount money.Amount) error
 	Release(ctx context.Context, disputeID uuid.UUID) error
-	Debit(ctx context.Context, disputeID uuid.UUID, bank string, fee money.Amount) error
+	Debit(ctx context.Context, disputeID uuid.UUID, bank, caseID string, fee money.Amount) error
 }
 
 type Bank interface {

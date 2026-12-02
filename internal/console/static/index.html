@@ -49,6 +49,7 @@
     <button data-tab="banks">Banks</button>
     <button data-tab="fraud">Fraud</button>
     <button data-tab="disputes">Disputes</button>
+    <button data-tab="settlement">Settlement</button>
   </nav>
   <div style="margin-left:auto; min-width:160px">
     <select id="merchant"><option>m_demo_1</option><option>m_demo_2</option><option>m_shop</option><option>m_shop_nofo</option><option>m_strict</option></select>
@@ -164,6 +165,28 @@
     </div>
   </section>
 
+  <section id="tab-settlement" class="hidden">
+    <div class="card table-wrap">
+      <h3>Settlement files (all banks)</h3>
+      <table><thead><tr><th>Bank</th><th>Period</th><th>Status</th><th>Lines</th><th>Matched</th><th>Discrepancies</th><th>Gross / fee / net</th><th>File</th></tr></thead>
+      <tbody id="settlement-files"></tbody></table>
+      <p class="muted">Each bank's file for a business period, reconciled against the ledger's receivable postings.
+        A matched capture moves from pending to available; lines that do not match are held as discrepancies.</p>
+    </div>
+    <div class="card table-wrap">
+      <h3 id="discrepancies-title">Open discrepancies</h3>
+      <table><thead><tr><th>Found</th><th>Bank</th><th>Kind</th><th>Item</th><th>Expected</th><th>Actual</th><th>Status</th><th>Payment</th></tr></thead>
+      <tbody id="settlement-discrepancies"></tbody></table>
+    </div>
+    <div class="card table-wrap">
+      <h3>Payouts for this merchant</h3>
+      <button class="primary" id="payout-now">Run payouts now</button>
+      <label><input type="checkbox" id="payout-fail"> Rail rejects this merchant's payouts (account_closed)</label>
+      <table><thead><tr><th>Started</th><th>Amount</th><th>Status</th><th>Rail ref / code</th></tr></thead>
+      <tbody id="payouts"></tbody></table>
+    </div>
+  </section>
+
   <section id="tab-banks" class="card hidden">
     <table><thead><tr><th>Bank</th><th>Mode</th><th></th></tr></thead><tbody id="banks"></tbody></table>
     <p class="muted">down: every charge declines with processing_error, so payments fail over to the next bank.
@@ -171,8 +194,9 @@
   </section>
 
   <section id="tab-balances" class="card hidden">
-    <table><thead><tr><th>Currency</th><th>Available</th><th>Reserved (open disputes)</th></tr></thead><tbody id="balances"></tbody></table>
-    <p class="muted">From the ledger: captured amounts minus fees, refunds and lost disputes with their fee. Fees are not returned on refunds.</p>
+    <table><thead><tr><th>Currency</th><th>Pending (bank not settled yet)</th><th>Available</th><th>Reserved (open disputes)</th><th>In transit (payouts)</th></tr></thead><tbody id="balances"></tbody></table>
+    <p class="muted">From the ledger: captured amounts minus fees, refunds and lost disputes with their fee. Fees are not returned on refunds.
+      A capture stays pending until its bank's settlement file confirms it; only available money is paid out.</p>
   </section>
   <section id="tab-subs" class="hidden">
     <div class="card">
@@ -271,6 +295,7 @@ function show(tab) {
   if (tab === "banks") loadBanks();
   if (tab === "fraud") { loadFraud(); timer = setInterval(loadFraud, 2000); }
   if (tab === "disputes") { loadDisputes(); timer = setInterval(loadDisputes, 2000); }
+  if (tab === "settlement") { loadSettlement(); timer = setInterval(loadSettlement, 3000); }
 }
 for (const b of document.querySelectorAll("nav button")) b.onclick = () => show(b.dataset.tab);
 $("merchant").onchange = () => show("list");
@@ -497,13 +522,53 @@ async function loadBanks() {
   };
 }
 
+let currentFile = null;
+const totalsText = (totals) => totals.map((t) => [t.gross, t.fee, t.net].map((m) => fmt({ minor: m, currency: t.currency })).join(" / ")).join("<br>") || "—";
+
+async function loadSettlement() {
+  const [files, disc, payouts] = await Promise.all([
+    api("/api/settlement/v1/files?limit=30"),
+    api(currentFile ? `/api/settlement/v1/files/${encodeURIComponent(currentFile)}/discrepancies` : "/api/settlement/v1/discrepancies?status=open&limit=100"),
+    api("/api/settlement/v1/payouts?limit=30"),
+  ]);
+  if (files.status === 200) {
+    $("settlement-files").innerHTML = files.body.files.map((f) => `
+      <tr class="click" data-id="${esc(f.id)}"><td>${esc(f.bank)}</td><td>${esc(f.period)} · ${esc(time(f.period_start))}</td>
+        <td class="s-${f.status === "rejected" ? "declined" : f.status === "booked" ? "captured" : "pending"}">${esc(f.status)}${f.reject_reason ? " · " + esc(f.reject_reason) : ""}</td>
+        <td>${esc(f.lines)}</td><td>${esc(f.matched)}</td><td>${esc(f.discrepancies)}</td><td>${totalsText(f.totals)}</td>
+        <td class="mono">${esc(f.id.slice(0, 8))}</td></tr>`).join("")
+      || `<tr><td colspan="8" class="muted">No files yet: the first arrives when the current period ends</td></tr>`;
+    for (const tr of document.querySelectorAll("#settlement-files tr.click")) tr.onclick = () => { currentFile = currentFile === tr.dataset.id ? null : tr.dataset.id; loadSettlement(); };
+  }
+  $("discrepancies-title").textContent = currentFile ? `Discrepancies of file ${currentFile.slice(0, 8)} (click the file again for all open)` : "Open discrepancies";
+  if (disc.status === 200) {
+    $("settlement-discrepancies").innerHTML = disc.body.discrepancies.map((d) => `
+      <tr><td>${esc(time(d.created_at))}</td><td>${esc(d.bank)}</td><td class="s-declined">${esc(d.kind)}</td>
+        <td>${esc(d.item_type)} <span class="mono">${esc(d.item_ref)}</span></td>
+        <td>${d.expected_minor == null ? "—" : esc(fmt({ minor: d.expected_minor, currency: d.currency }))}</td>
+        <td>${d.actual_minor == null ? "—" : esc(fmt({ minor: d.actual_minor, currency: d.currency }))}</td>
+        <td>${esc(d.status)}</td><td class="mono">${esc(d.payment_id || "—")}</td></tr>`).join("")
+      || `<tr><td colspan="8" class="muted">None</td></tr>`;
+  }
+  if (payouts.status === 200) {
+    $("payouts").innerHTML = payouts.body.payouts.map((p) => `
+      <tr><td>${esc(time(p.created_at))}</td><td>${esc(fmt({ minor: p.amount_minor, currency: p.currency }))}</td>
+        <td class="s-${p.status === "paid" ? "captured" : p.status === "failed" ? "declined" : "pending"}">${esc(p.status)}</td>
+        <td class="mono">${esc(p.rail_ref || p.failure_code || "—")}</td></tr>`).join("")
+      || `<tr><td colspan="4" class="muted">No payouts for this merchant yet</td></tr>`;
+  }
+}
+$("payout-now").onclick = async () => { await api("/api/settlement/v1/payout-runs", { method: "POST" }); loadSettlement(); };
+$("payout-fail").onchange = () => api(`/api/bank-sim/v1/test/payouts/merchants/${merchant()}`,
+  { method: "PUT", body: JSON.stringify({ fail: $("payout-fail").checked }) });
+
 async function loadBalances() {
   const res = await api(`/api/ledger/v1/merchants/${merchant()}/balances`);
   if (res.status !== 200) return;
   $("balances").innerHTML = res.body.balances.length
-    ? res.body.balances.map((b) => `<tr><td>${esc(b.currency)}</td><td>${esc(fmt({ minor: b.available_minor, currency: b.currency }))}</td>
-        <td>${esc(fmt({ minor: b.reserved_minor, currency: b.currency }))}</td></tr>`).join("")
-    : `<tr><td colspan="3" class="muted">No postings yet</td></tr>`;
+    ? res.body.balances.map((b) => `<tr><td>${esc(b.currency)}</td>${["pending_minor", "available_minor", "reserved_minor", "in_transit_minor"]
+        .map((k) => `<td>${esc(fmt({ minor: b[k], currency: b.currency }))}</td>`).join("")}</tr>`).join("")
+    : `<tr><td colspan="5" class="muted">No postings yet</td></tr>`;
 }
 
 const time = (t) => t ? new Date(t).toLocaleTimeString() : "—";

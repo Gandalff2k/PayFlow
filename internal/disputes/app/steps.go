@@ -145,7 +145,7 @@ func (s *Service) call(ctx context.Context, d domain.Dispute, step domain.Step) 
 	case domain.StepRelease:
 		return plain, s.ledger.Release(ctx, d.ID)
 	case domain.StepDebit:
-		return plain, s.ledger.Debit(ctx, d.ID, d.Bank, d.Fee)
+		return plain, s.ledger.Debit(ctx, d.ID, d.Bank, d.CaseID, d.Fee)
 	}
 	return stepResult{}, fmt.Errorf("unknown step %q", step)
 }

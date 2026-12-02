@@ -31,7 +31,8 @@ type MerchantEvent struct {
 func merchantFacing(eventType string) bool {
 	switch eventType {
 	case contracts.TypePaymentCaptured, contracts.TypePaymentDeclined, contracts.TypePaymentRefunded,
-		contracts.TypeDisputeOpened, contracts.TypeDisputeWon, contracts.TypeDisputeLost:
+		contracts.TypeDisputeOpened, contracts.TypeDisputeWon, contracts.TypeDisputeLost,
+		contracts.TypePayoutCompleted, contracts.TypePayoutFailed:
 		return true
 	default:
 		return strings.HasPrefix(eventType, "subscription.")

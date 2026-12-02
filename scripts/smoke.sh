@@ -6,7 +6,8 @@ set -euo pipefail
 compose=(docker compose -f deploy/compose/compose.yaml)
 replicas=("payments-1:18081" "payments-2:18082" "ledger-1:18083" "ledger-2:18084" "billing-1:18085" "billing-2:18086"
   "webhooks-1:18087" "webhooks-2:18088" "bank-sim:18089" "merchant-sim:18091" "console:18080"
-  "antifraud-1:18092" "antifraud-2:18093" "trafficgen:18094" "vault:18095" "disputes-1:18096" "disputes-2:18097")
+  "antifraud-1:18092" "antifraud-2:18093" "trafficgen:18094" "vault:18095" "disputes-1:18096" "disputes-2:18097"
+  "settlement-1:18098" "settlement-2:18099")
 
 cleanup() { "${compose[@]}" down -v --remove-orphans >/dev/null 2>&1 || true; }
 trap cleanup EXIT
@@ -60,6 +61,10 @@ json() { curl -sS -H 'Content-Type: application/json' -H 'X-Merchant-Id: m_smoke
 field() { python3 -c 'import json,sys; v=json.load(sys.stdin)
 for k in sys.argv[1].split("."): v=v[int(k)] if isinstance(v, list) else v[k]
 print(v)' "$1"; }
+# What the ledger owes the merchant in all: pending (the bank has not settled the capture yet)
+# plus available. Settlement files arrive every two minutes and move money between the two at any
+# moment, so the checks before stage 7 read the sum.
+owed() { python3 -c 'import json,sys; b=json.load(sys.stdin)["balances"][0]; print(b["pending_minor"]+b["available_minor"])'; }
 pay() { json -w '\n%{http_code}' -H "Idempotency-Key: $1" -d "{\"amount\":{\"minor\":$2,\"currency\":\"USD\"},\"card_token\":\"$3\"}" "http://localhost:$4/v1/payments"; }
 expect_status() {
   local got=${1##*$'\n'}
@@ -98,7 +103,7 @@ echo "ok: vault tokenizes a card and refuses to detokenize without a caller key"
 wait_balance() {
   local want=$1 got=""
   for _ in $(seq 1 50); do
-    got=$(curl -fsS http://localhost:18083/v1/merchants/m_smoke/balances | field balances.0.available_minor 2>/dev/null || true)
+    got=$(curl -fsS http://localhost:18083/v1/merchants/m_smoke/balances | owed 2>/dev/null || true)
     [[ "$got" == "$want" ]] && return 0
     sleep 0.1
   done
@@ -224,7 +229,7 @@ wait_until "retry recovered the month" 45 recovered
 echo "ok: retry captured, subscription active with 2 paid periods"
 
 # Each period: 999 - (round_half_even(999 × 290 / 10000) + 30) = 999 - 59 = 940
-sub_balance() { [[ $(curl -fsS http://localhost:18084/v1/merchants/m_sub/balances | field balances.0.available_minor 2>/dev/null) == 1880 ]]; }
+sub_balance() { [[ $(curl -fsS http://localhost:18084/v1/merchants/m_sub/balances | owed 2>/dev/null) == 1880 ]]; }
 wait_until "ledger balance 2 × (amount - fee)" 10 sub_balance
 echo "ok: ledger balance holds both paid periods"
 
@@ -371,7 +376,9 @@ PY
 dispute_of() { dsp "http://localhost:18096/v1/disputes?payment_id=$1" | field "disputes.0.$2" 2>/dev/null; }
 dispute_is() { [[ $(dispute_of "$1" status) == "$2" && $(dispute_of "$1" funds) == "$3" ]]; }
 dispute_balance() { curl -fsS http://localhost:18084/v1/merchants/m_dispute/balances | field "balances.0.$1"; }
-balance_is() { [[ $(dispute_balance available_minor) == "$1" && $(dispute_balance reserved_minor) == "$2" ]]; }
+balance_is() {
+  [[ $(curl -fsS http://localhost:18084/v1/merchants/m_dispute/balances | owed) == "$1" && $(dispute_balance reserved_minor) == "$2" ]]
+}
 payment_knows_dispute() { [[ $(dsp "http://localhost:18081/v1/payments/$1" | field disputes.0.status 2>/dev/null) == "$2" ]]; }
 
 # Each 20.00 payment: fee round_half_even(2000 × 290 / 10000) + 30 = 88, so 1912 available.
@@ -497,13 +504,126 @@ PY
 wait_until "signed dispute webhooks" 20 dispute_webhooks
 echo "ok: merchant-sim received dispute.opened, dispute.won and dispute.lost with valid signatures"
 
+# Stage 7: settlement and payouts. bank-sim closes a business period every two minutes and
+# serves each bank's file ten seconds later; settlement reconciles it against the ledger.
+bank_period=$(curl -fsS http://localhost:18089/v1/test/settlement/period | field settlement_period)
+"${compose[@]}" logs settlement-1 | grep -q "\"settlement_period\":\"${bank_period}\"" \
+  || { echo "settlement and bank-sim disagree on SETTLEMENT_PERIOD (bank-sim: ${bank_period})" >&2; exit 1; }
+echo "ok: settlement and bank-sim use the same business period (${bank_period})"
+
+stl() { curl -sS -H 'Content-Type: application/json' -H "X-Merchant-Id: $1" "${@:2}"; }
+stl_balance() { curl -fsS "http://localhost:18083/v1/merchants/$1/balances" | field "balances.0.$2" 2>/dev/null; }
+for m in m_settle m_payfail; do
+  secret=$(stl "$m" -d "{\"url\":\"http://merchant-sim:8080/webhooks/${m}\"}" http://localhost:18087/v1/webhook-endpoints | field secret)
+  curl -fsS -X PUT -H 'Content-Type: application/json' -d "{\"secret\":\"${secret}\"}" "http://localhost:18091/v1/endpoints/${m}/secret"
+done
+# The rail rejects m_payfail before it has money, so no scheduled run can pay it first.
+curl -fsS -X PUT -H 'Content-Type: application/json' -d '{"fail":true}' http://localhost:18089/v1/test/payouts/merchants/m_payfail
+settle_pay() { # merchant key serial; a scripted approval, so bank_a's own declines and failover stay out
+  local pan r
+  pan=$(sim_pan 00 "$3")
+  script_card "$pan" '["approved"]'
+  r=$(stl "$1" -H "Idempotency-Key: $2" -d "{\"amount\":{\"minor\":1000,\"currency\":\"USD\"},\"card_token\":\"$(tokenize "$pan")\"}" \
+    http://localhost:18081/v1/payments)
+  python3 - "$r" <<'PY'
+import json, sys
+p = json.loads(sys.argv[1])
+bank = next((a["bank"] for a in p.get("attempts", []) if a["status"] == "approved"), "")
+if p.get("status") != "captured" or bank != "bank_a":
+    sys.exit("settlement payment: %s" % sys.argv[1])
+print(p["id"])
+PY
+}
+s_drop=$(settle_pay m_settle stl-drop 7101)
+s_amount=$(settle_pay m_settle stl-amount 7102)
+s_dup=$(settle_pay m_settle stl-dup 7103)
+s_clean=$(settle_pay m_settle stl-clean 7104)
+settle_pay m_payfail stl-fail 7105 >/dev/null
+faults=$(curl -fsS -H 'Content-Type: application/json' -d "{\"bank\":\"bank_a\",\"faults\":[{\"drop\":\"${s_drop}\"},
+  {\"amount\":\"${s_amount}\",\"delta_minor\":-1},{\"duplicate\":\"${s_dup}\"},{\"unknown\":{\"currency\":\"USD\",\"gross_minor\":777}}]}" \
+  http://localhost:18089/v1/test/settlement/faults)
+s_unknown=$(field unknown_refs.0 <<<"$faults")
+# 10.00 USD: fee round_half_even(1000 × 290 / 10000) + 30 = 59, so 941 net per payment.
+pending_only() { [[ $(stl_balance m_settle pending_minor) == 3764 && $(stl_balance m_settle available_minor) == 0 ]]; }
+wait_until "four captures pending" 10 pending_only
+echo "ok: captures land in pending, not available"
+
+stl_started=$SECONDS
+disc_kinds() {
+  python3 - "$(curl -fsS 'http://localhost:18098/v1/discrepancies?limit=500')" "$s_drop" "$s_amount" "$s_dup" "$s_unknown" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])["discrepancies"]
+want = dict(zip(sys.argv[2:], ["missing_in_bank", "amount_mismatch", "duplicate_in_bank", "missing_in_ledger"]))
+ours = [x for x in d if x["item_ref"] in want and x["status"] == "open"]
+got = {x["item_ref"]: x["kind"] for x in ours}
+sys.exit(0 if len(ours) == 4 and got == want else 1)
+PY
+}
+# Matched captures become available after the file of their period: the clean one, and the first
+# line of the duplicated one.
+released() { [[ $(stl_balance m_settle pending_minor) == 1882 ]]; }
+wait_until "the clean captures released by the bank's file" 200 released
+echo "ok: matched captures moved to available after the file ($((SECONDS - stl_started))s)"
+
+curl -fsS -X POST http://localhost:18098/v1/payout-runs >/dev/null
+payout_status() { stl "$1" "http://localhost:18098/v1/payouts?limit=5" | field payouts.0.status 2>/dev/null; }
+paid_out() { [[ $(payout_status m_settle) == paid && $(stl_balance m_settle available_minor) == 0 && $(stl_balance m_settle in_transit_minor) == 0 ]]; }
+wait_until "m_settle paid out" 30 paid_out
+[[ $(stl_balance m_settle pending_minor) == 1882 ]] || { echo "the dropped and the changed capture must stay pending" >&2; exit 1; }
+echo "ok: payout drained m_settle's available balance to zero; the dropped and changed captures stay pending"
+payfail_back() {
+  [[ $(stl_balance m_payfail available_minor) == 941 ]] || return 1
+  [[ $(payout_status m_payfail) == failed ]] && return 0
+  curl -fsS -X POST http://localhost:18098/v1/payout-runs >/dev/null; return 1
+}
+wait_until "m_payfail's failed payout returned to available" 200 payfail_back
+echo "ok: a payout the rail rejects is cancelled and the money is available again"
+payout_webhooks() {
+  python3 - "$(curl -fsS 'http://localhost:18091/v1/received?endpoint=m_settle')" "$(curl -fsS 'http://localhost:18091/v1/received?endpoint=m_payfail')" <<'PY'
+import json, sys
+ok, fail = (json.loads(a)["received"] for a in sys.argv[1:])
+good = lambda rs, t: any(r["type"] == t and r["answered_status"] == 200 and r["signature_valid"] for r in rs)
+sys.exit(0 if good(ok, "payout.completed") and good(fail, "payout.failed") else 1)
+PY
+}
+wait_until "payout webhooks" 20 payout_webhooks
+echo "ok: merchant-sim received payout.completed and payout.failed with valid signatures"
+
+wait_until "all four planted faults as discrepancies" 300 disc_kinds
+echo "ok: exactly the four planted faults became discrepancies of the right kinds ($((SECONDS - stl_started))s)"
+disc_events=$("${compose[@]}" exec -T kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 \
+  --topic settlement.events --from-beginning --timeout-ms 5000 2>/dev/null \
+  | grep '"settlement.discrepancy_found"' | grep -cE "${s_drop}|${s_amount}|${s_dup}|${s_unknown}" || true)
+(( disc_events == 4 )) || { echo "${disc_events} discrepancy events for the planted faults, want 4" >&2; exit 1; }
+echo "ok: settlement.discrepancy_found × 4 in Kafka"
+
+unbalanced=$("${compose[@]}" exec -T postgres psql -U payflow -d ledger -Atc \
+  "select count(*) from (select currency from entries group by currency having sum(amount_minor) <> 0) x")
+[[ "$unbalanced" == 0 ]] || { echo "the ledger does not sum to zero in ${unbalanced} currencies" >&2; exit 1; }
+echo "ok: the ledger sums to zero per currency"
+
+rss() { curl -fsS http://localhost:18098/metrics | awk '/^process_resident_memory_bytes/ {printf "%d", $2 / 1048576}'; }
+rss_before=$(rss)
+last=$(curl -fsS http://localhost:18089/v1/test/settlement/period | field period)
+load_period=$((last - 1000))
+curl -fsS -H 'Content-Type: application/json' -d "{\"bank\":\"bank_load\",\"period\":${load_period},\"lines\":100000}" \
+  http://localhost:18089/v1/test/settlement/synthetic >/dev/null
+load_start=$(date +%s.%N)
+curl -fsS -H 'Content-Type: application/json' -d "{\"bank\":\"bank_load\",\"period\":${load_period}}" http://localhost:18098/v1/files/fetch >/dev/null
+load_booked() { [[ $(curl -fsS 'http://localhost:18098/v1/files?bank=bank_load' | field files.0.status 2>/dev/null) == booked ]]; }
+wait_until "the 100 000-line file ingested and matched" 30 load_booked
+load_secs=$(python3 -c "import time; print(round(time.time() - $load_start, 1))")
+lines=$(curl -fsS 'http://localhost:18098/v1/files?bank=bank_load' | field files.0.lines)
+[[ "$lines" == 100000 ]] || { echo "large file has ${lines} lines" >&2; exit 1; }
+echo "ok: a 100 000-line file streamed in and matched in ${load_secs}s (settlement-1 RSS ${rss_before} → $(rss) MiB, either replica may have run it)"
+
 # Stage 5: card numbers live only in vault. Every PAN used above and by trafficgen (published
 # test cards and the simulator range) is looked for in every other service's database, every
 # Kafka topic and every container's log, and in vault's database too, which holds only ciphertext.
 # The look-arounds keep a hex run inside a ciphertext from matching by chance.
 pan_regex='(?<![0-9a-fA-F])(999999[0-9]{10}|4242424242424242|4000000000009995|4000000000000002|4000000000009979)(?![0-9a-fA-F])'
 pan_hits() { grep -cP "$pan_regex" || true; }
-for db in payments billing antifraud ledger webhooks vault disputes; do
+for db in payments billing antifraud ledger webhooks vault disputes settlement; do
   hits=$("${compose[@]}" exec -T postgres pg_dump -U payflow -d "$db" --data-only | pan_hits)
   [[ "$hits" == 0 ]] || { echo "${hits} lines with a card number in the ${db} database" >&2; exit 1; }
 done

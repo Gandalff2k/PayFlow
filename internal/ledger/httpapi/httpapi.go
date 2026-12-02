@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -11,34 +12,48 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/Gandalff2k/PayFlow/internal/ledger/disputes"
+	"github.com/Gandalff2k/PayFlow/internal/ledger/settlement"
 	"github.com/Gandalff2k/PayFlow/internal/ledger/store"
 	"github.com/Gandalff2k/PayFlow/internal/platform/money"
 )
 
 type Handler struct {
-	Pool     *pgxpool.Pool
-	Log      *slog.Logger
-	disputes disputes.Commands
-	commands *prometheus.CounterVec
+	Pool               *pgxpool.Pool
+	Log                *slog.Logger
+	disputes           disputes.Commands
+	settlement         settlement.Commands
+	commands           *prometheus.CounterVec
+	settlementCommands *prometheus.CounterVec
 }
 
 func New(pool *pgxpool.Pool, log *slog.Logger, reg prometheus.Registerer) *Handler {
 	h := &Handler{
-		Pool: pool, Log: log, disputes: disputes.Commands{Pool: pool},
+		Pool: pool, Log: log, disputes: disputes.Commands{Pool: pool}, settlement: settlement.Commands{Pool: pool},
 		commands: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "ledger_dispute_commands_total",
 			Help: "Dispute commands from the disputes saga by command and result.",
 		}, []string{"command", "result"}),
+		settlementCommands: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "ledger_settlement_commands_total",
+			Help: "Settlement and payout commands from the settlement service by command and result.",
+		}, []string{"command", "result"}),
 	}
-	reg.MustRegister(h.commands)
+	reg.MustRegister(h.commands, h.settlementCommands)
 	return h
 }
 
 func (h *Handler) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/merchants/{id}/balances", h.balances)
+	mux.HandleFunc("GET /v1/balances", h.payable)
+	mux.HandleFunc("GET /v1/banks/{bank}/receivable-items", h.receivableItems)
 	mux.HandleFunc("POST /v1/disputes/{id}/freeze", h.freeze)
 	mux.HandleFunc("POST /v1/disputes/{id}/release", h.release)
 	mux.HandleFunc("POST /v1/disputes/{id}/debit", h.debit)
+	mux.HandleFunc("POST /v1/settlements/{file_id}", h.settle)
+	mux.HandleFunc("POST /v1/settlements/{file_id}/releases", h.releaseCaptures)
+	mux.HandleFunc("POST /v1/payouts/{id}/reserve", h.reservePayout)
+	mux.HandleFunc("POST /v1/payouts/{id}/complete", h.completePayout)
+	mux.HandleFunc("POST /v1/payouts/{id}/cancel", h.cancelPayout)
 }
 
 func (h *Handler) balances(w http.ResponseWriter, r *http.Request) {
@@ -58,28 +73,29 @@ func (h *Handler) freeze(w http.ResponseWriter, r *http.Request) {
 		MerchantID string       `json:"merchant_id"`
 		Amount     money.Amount `json:"amount"`
 	}
-	h.command(w, r, "freeze", &body, func(id uuid.UUID) (disputes.Result, error) {
-		return h.disputes.Freeze(r.Context(), id, body.PaymentID, body.MerchantID, body.Amount)
+	h.command(w, r, "freeze", &body, func(ctx context.Context, id uuid.UUID) (disputes.Result, error) {
+		return h.disputes.Freeze(ctx, id, body.PaymentID, body.MerchantID, body.Amount)
 	})
 }
 
 func (h *Handler) release(w http.ResponseWriter, r *http.Request) {
-	h.command(w, r, "release", nil, func(id uuid.UUID) (disputes.Result, error) {
-		return h.disputes.Release(r.Context(), id)
+	h.command(w, r, "release", nil, func(ctx context.Context, id uuid.UUID) (disputes.Result, error) {
+		return h.disputes.Release(ctx, id)
 	})
 }
 
 func (h *Handler) debit(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Bank string       `json:"bank"`
-		Fee  money.Amount `json:"fee"`
+		Bank   string       `json:"bank"`
+		CaseID string       `json:"case_id"`
+		Fee    money.Amount `json:"fee"`
 	}
-	h.command(w, r, "debit", &body, func(id uuid.UUID) (disputes.Result, error) {
-		return h.disputes.Debit(r.Context(), id, body.Bank, body.Fee)
+	h.command(w, r, "debit", &body, func(ctx context.Context, id uuid.UUID) (disputes.Result, error) {
+		return h.disputes.Debit(ctx, id, body.Bank, body.CaseID, body.Fee)
 	})
 }
 
-func (h *Handler) command(w http.ResponseWriter, r *http.Request, name string, body any, run func(uuid.UUID) (disputes.Result, error)) {
+func (h *Handler) command(w http.ResponseWriter, r *http.Request, name string, body any, run func(context.Context, uuid.UUID) (disputes.Result, error)) {
 	id, err := uuid.Parse(r.PathValue("id"))
 	if err == nil && body != nil {
 		err = json.NewDecoder(r.Body).Decode(body)
@@ -89,7 +105,7 @@ func (h *Handler) command(w http.ResponseWriter, r *http.Request, name string, b
 		writeError(w, http.StatusUnprocessableEntity, "invalid_request")
 		return
 	}
-	result, err := run(id)
+	result, err := run(r.Context(), id)
 	switch {
 	case err == nil:
 		h.commands.WithLabelValues(name, string(result)).Inc()

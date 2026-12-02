@@ -152,7 +152,7 @@ func (l *fakeLedger) Freeze(_ context.Context, id, _ uuid.UUID, _ string, _ mone
 	return l.step("freeze", id)
 }
 func (l *fakeLedger) Release(_ context.Context, id uuid.UUID) error { return l.step("release", id) }
-func (l *fakeLedger) Debit(_ context.Context, id uuid.UUID, _ string, _ money.Amount) error {
+func (l *fakeLedger) Debit(_ context.Context, id uuid.UUID, _, _ string, _ money.Amount) error {
 	return l.step("debit", id)
 }
 

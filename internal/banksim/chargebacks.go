@@ -75,6 +75,9 @@ type chargebackCase struct {
 	response  string
 	decideAt  time.Time
 	outcome   string
+	// resolvedAt is when the bank decided, not when someone looked: a lost case's settlement
+	// period must not depend on when the feed was read.
+	resolvedAt time.Time
 }
 
 type plannedChargeback struct {
@@ -127,7 +130,9 @@ func (s *Server) advance() {
 		if !ok {
 			continue // fully refunded: nothing left to dispute
 		}
-		s.open(p.bank, p.attemptID, c, amount, p.reason, p.contested, s.cfg.RespondWithin)
+		// Opened when it was due, not when someone looked, so a case nobody read in time is still
+		// lost at its own deadline.
+		s.open(p.bank, p.attemptID, c, amount, p.reason, p.contested, p.dueAt, s.cfg.RespondWithin)
 	}
 	s.planned = keep
 
@@ -136,9 +141,9 @@ func (s *Server) advance() {
 		for _, cs := range b.openCases() {
 			switch {
 			case cs.status == caseOpen && !now.Before(cs.respondBy):
-				b.resolve(cs, OutcomeLost)
+				b.resolve(cs, OutcomeLost, cs.respondBy)
 			case cs.status == caseUnderReview && !now.Before(cs.decideAt):
-				b.resolve(cs, cs.contested)
+				b.resolve(cs, cs.contested, cs.decideAt)
 			}
 		}
 	}
@@ -175,10 +180,10 @@ func (b *bank) hold(cs *chargebackCase, sign int64) {
 	}
 }
 
-func (s *Server) open(b *bank, attemptID string, c *charge, amount money.Amount, reason, contested string, within time.Duration) *chargebackCase {
+func (s *Server) open(b *bank, attemptID string, c *charge, amount money.Amount, reason, contested string, at time.Time, within time.Duration) *chargebackCase {
 	cs := &chargebackCase{
 		id: "cb_" + uuid.NewString(), attemptID: attemptID, reference: c.reference, amount: amount,
-		reason: reason, contested: contested, respondBy: s.now().Add(within).UTC().Truncate(time.Millisecond), status: caseOpen,
+		reason: reason, contested: contested, respondBy: at.Add(within).UTC().Truncate(time.Millisecond), status: caseOpen,
 	}
 	b.cases[cs.id] = cs
 	b.hold(cs, +1)
@@ -191,8 +196,8 @@ func (s *Server) open(b *bank, attemptID string, c *charge, amount money.Amount,
 }
 
 // resolve closes a case. A won case gives the held amount back; a lost one keeps it for good.
-func (b *bank) resolve(cs *chargebackCase, outcome string) {
-	cs.status, cs.outcome = caseResolved, outcome
+func (b *bank) resolve(cs *chargebackCase, outcome string, at time.Time) {
+	cs.status, cs.outcome, cs.resolvedAt = caseResolved, outcome, at
 	if outcome == OutcomeWon {
 		b.hold(cs, -1)
 	}
@@ -270,7 +275,7 @@ func (s *Server) respond(w http.ResponseWriter, r *http.Request) {
 		return
 	case req.Action == ActionAccept:
 		cs.response = req.Action
-		b.resolve(cs, OutcomeLost)
+		b.resolve(cs, OutcomeLost, s.now())
 	default:
 		cs.response, cs.status, cs.decideAt = req.Action, caseUnderReview, s.now().Add(s.cfg.DecisionDelay)
 	}
@@ -334,7 +339,7 @@ func (s *Server) openChargeback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "amount must be positive and at most what is left of the charge", http.StatusUnprocessableEntity)
 		return
 	}
-	cs := s.open(b, req.AttemptID, c, amount, req.Reason, contested, within)
+	cs := s.open(b, req.AttemptID, c, amount, req.Reason, contested, s.now(), within)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
 	_ = json.NewEncoder(w).Encode(map[string]any{"case_id": cs.id, "respond_by": cs.respondBy})

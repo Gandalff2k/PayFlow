@@ -134,6 +134,34 @@ x-disputes: &disputes
   stop_grace_period: 30s
   restart: unless-stopped
 
+x-settlement: &settlement
+  image: payflow/settlement:dev
+  pull_policy: never
+  environment: &settlement-env
+    HTTP_ADDR: ":8080"
+    LOG_LEVEL: info
+    SHUTDOWN_TIMEOUT: 25s
+    DATABASE_URL: postgres://payflow:payflow@postgres:5432/settlement?sslmode=disable
+    KAFKA_BROKERS: kafka:9092
+    LEDGER_URL: http://ledger-1:8080
+    BANKSIM_URL: http://bank-sim:8080
+    PAYOUT_RAIL_URL: http://bank-sim:8080
+    BANKS: bank_a,bank_b,bank_c
+    # Settlement time in minutes instead of days (stage 7). SETTLEMENT_PERIOD and FILE_DELAY
+    # must equal bank-sim's. One grace period instead of two keeps smoke a period shorter; it
+    # still covers an item that falls just across a period boundary.
+    SETTLEMENT_PERIOD: 2m
+    FILE_DELAY: 10s
+    SETTLEMENT_GRACE_PERIODS: "1"
+    PAYOUT_INTERVAL: 3m
+  depends_on:
+    settlement-migrate:
+      condition: service_completed_successfully
+    kafka-init:
+      condition: service_completed_successfully
+  stop_grace_period: 30s
+  restart: unless-stopped
+
 services:
   postgres:
     image: postgres:17.6
@@ -243,10 +271,13 @@ services:
           --partitions 12 --config retention.ms=604800000
         $$topics --bootstrap-server kafka:9092 --create --if-not-exists --topic disputes.events \
           --partitions 12 --config retention.ms=2592000000
+        $$topics --bootstrap-server kafka:9092 --create --if-not-exists --topic settlement.events \
+          --partitions 12 --config retention.ms=2592000000
         for dlq in payments.events.dlq.ledger payments.events.dlq.billing payments.events.dlq.webhooks \
                    billing.events.dlq.payments billing.events.dlq.webhooks \
                    disputes.events.dlq.payments-disputes disputes.events.dlq.antifraud-disputes \
-                   disputes.events.dlq.billing disputes.events.dlq.webhooks; do
+                   disputes.events.dlq.billing disputes.events.dlq.webhooks \
+                   settlement.events.dlq.webhooks; do
           $$topics --bootstrap-server kafka:9092 --create --if-not-exists --topic "$$dlq" \
             --partitions 1 --config retention.ms=2592000000
         done
@@ -319,6 +350,10 @@ services:
       CHARGEBACK_DELAY: 30s
       CHARGEBACK_RESPOND_WITHIN: 2m
       DISPUTE_DECISION_DELAY: 20s
+      # Settlement files every two minutes (stage 7); must equal settlement's.
+      SETTLEMENT_PERIOD: 2m
+      FILE_DELAY: 10s
+      BANK_ACQUIRER_FEES: bank_a=150;bank_b=120;bank_c=180
     ports:
       - "18089:8080"
     restart: unless-stopped
@@ -456,6 +491,28 @@ services:
     ports:
       - "18097:8080"
 
+  settlement-migrate:
+    build:
+      <<: *build
+      args:
+        SERVICE: settlement
+    image: payflow/settlement:dev
+    command: ["migrate"]
+    environment: *settlement-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  settlement-1:
+    <<: *settlement
+    ports:
+      - "18098:8080"
+
+  settlement-2:
+    <<: *settlement
+    ports:
+      - "18099:8080"
+
   trafficgen:
     build:
       <<: *build
@@ -504,6 +561,7 @@ services:
       TRAFFICGEN_URL: http://trafficgen:8080
       VAULT_URL: http://vault:8080
       DISPUTES_URL: http://disputes-1:8080
+      SETTLEMENT_URL: http://settlement-1:8080
     ports:
       - "18080:8080"
     depends_on:

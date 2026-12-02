@@ -32,12 +32,19 @@ func main() {
 			chargebackDelay, err1 := config.Duration("CHARGEBACK_DELAY", 24*time.Hour)
 			respondWithin, err2 := config.Duration("CHARGEBACK_RESPOND_WITHIN", 168*time.Hour)
 			decisionDelay, err3 := config.Duration("DISPUTE_DECISION_DELAY", 72*time.Hour)
-			if err := errors.Join(err1, err2, err3); err != nil {
+			period, err4 := config.Duration("SETTLEMENT_PERIOD", 24*time.Hour)
+			fileDelay, err5 := config.Duration("FILE_DELAY", time.Hour)
+			fees, err6 := banksim.ParseAcquirerFees(config.String("BANK_ACQUIRER_FEES", "bank_a=150;bank_b=120;bank_c=180"))
+			if err := errors.Join(err1, err2, err3, err4, err5, err6); err != nil {
 				return app.Components{}, err
+			}
+			if period <= 0 {
+				return app.Components{}, errors.New("SETTLEMENT_PERIOD must be positive")
 			}
 			sim := banksim.New(banksim.Config{
 				Banks: banks, Latency: latency, SlowDelay: slow, Profiles: profiles,
 				ChargebackDelay: chargebackDelay, RespondWithin: respondWithin, DecisionDelay: decisionDelay,
+				SettlementPeriod: period, FileDelay: fileDelay, AcquirerFees: fees,
 			}, env.Registry)
 			return app.Components{Routes: sim.Routes}, nil
 		},

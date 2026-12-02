@@ -31,8 +31,8 @@ func TestCaptureThenFullRefundLeavesMerchantOwingTheFee(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := -balance([]Posting{captured}, MerchantAvailable("m")); got != 1037 {
-		t.Fatalf("merchant available after capture %d, want 1037", got)
+	if got := -balance([]Posting{captured}, MerchantPending("m")); got != 1037 {
+		t.Fatalf("merchant pending after capture %d, want 1037", got)
 	}
 	refunded, err := Refunded(uuid.New(), uuid.New(), contracts.PaymentRefunded{
 		PaymentID: pay, MerchantID: "m", Amount: money.New(1099, money.USD), Bank: "bank_a",
@@ -41,8 +41,8 @@ func TestCaptureThenFullRefundLeavesMerchantOwingTheFee(t *testing.T) {
 		t.Fatal(err)
 	}
 	all := []Posting{captured, refunded}
-	if got := -balance(all, MerchantAvailable("m")); got != -62 {
-		t.Fatalf("merchant available after full refund %d, want -62", got)
+	if got := -balance(all, MerchantPending("m")) - balance(all, MerchantAvailable("m")); got != -62 {
+		t.Fatalf("merchant pending + available after full refund %d, want -62", got)
 	}
 	if got := balance(all, BankReceivable("bank_a")); got != 0 {
 		t.Fatalf("bank receivable %d, want 0", got)
@@ -103,7 +103,7 @@ func TestDisputePostingsBalanceAndEmptyTheReserve(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		debit, err := Debit(dispute, pay, "m", "bank_a", amount, fee)
+		debit, err := Debit(dispute, pay, "m", "bank_a", "cb_1", amount, fee)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -117,6 +117,73 @@ func TestDisputePostingsBalanceAndEmptyTheReserve(t *testing.T) {
 		}
 		if got := -balance([]Posting{freeze, debit}, MerchantAvailable("m")); got != -amount.Minor-fee.Minor {
 			t.Fatalf("available after debit %d, want %d", got, -amount.Minor-fee.Minor)
+		}
+	})
+}
+
+func TestSettlementAndPayoutPostings(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		cur := rapid.SampledFrom(money.Currencies()).Draw(t, "currency")
+		amount := rapid.Int64Range(1, 1<<40).Draw(t, "amount")
+		fee := rapid.Int64Range(0, amount).Draw(t, "fee")
+		pay := uuid.New()
+		captured, err := Captured(uuid.New(), uuid.New(), contracts.PaymentCaptured{
+			PaymentID: pay, MerchantID: "m", Amount: money.New(amount, cur), Fee: money.New(fee, cur), Bank: "b",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		net := money.New(amount-fee, cur)
+		var all []Posting
+		all = append(all, captured)
+		if net.Minor > 0 {
+			release, relErr := ReleaseCapture(pay, "m", net, "file-1")
+			if relErr != nil {
+				t.Fatal(relErr)
+			}
+			all = append(all, release)
+		}
+		if got := balance(all, MerchantPending("m")); got != 0 {
+			t.Fatalf("pending after release %d", got)
+		}
+		if got := -balance(all, MerchantAvailable("m")); got != net.Minor {
+			t.Fatalf("available after release %d, want %d", got, net.Minor)
+		}
+		receivable := balance(all, BankReceivable("b"))
+
+		acq := rapid.Int64Range(0, amount).Draw(t, "acquirer fee")
+		settled, err := Settlement("file-1", "b", money.New(amount, cur), money.New(acq, cur), money.New(amount-acq, cur))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := balance([]Posting{settled}, BankReceivable("b")); got != -amount {
+			t.Fatalf("settlement takes %d off the receivable, want %d", got, -amount)
+		}
+		if net.Minor > 0 {
+			payout := uuid.New()
+			reserve, err := PayoutReserve(payout, "m", net)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, end := range []func(uuid.UUID, string, money.Amount) (Posting, error){PayoutComplete, PayoutCancel} {
+				settle, err := end(payout, "m", net)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if settle.ID != PayoutSettleID(payout) {
+					t.Fatalf("%s must use the shared settle id", settle.Kind)
+				}
+				both := []Posting{reserve, settle}
+				if got := balance(both, PayoutsInTransit("m")); got != 0 {
+					t.Fatalf("%s leaves in transit %d", settle.Kind, got)
+				}
+				if got := balance(both, BankReceivable("b")); got != 0 {
+					t.Fatalf("payouts must not touch the receivable")
+				}
+			}
+		}
+		if got := balance(all[1:], BankReceivable("b")); got != 0 || receivable != amount {
+			t.Fatalf("a release must not touch the receivable: %d", got)
 		}
 	})
 }

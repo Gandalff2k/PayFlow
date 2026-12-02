@@ -127,7 +127,8 @@ func balance(t *testing.T, pool *pgxpool.Pool, merchant string) int64 {
 	if len(bs) == 0 {
 		return 0
 	}
-	return bs[0].AvailableMinor
+	// What the merchant is owed in all: captures stay pending until a bank settles them.
+	return bs[0].PendingMinor + bs[0].AvailableMinor
 }
 
 func TestDuplicatesPoisonAndBalances(t *testing.T) {

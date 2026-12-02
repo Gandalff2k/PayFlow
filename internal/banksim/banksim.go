@@ -33,6 +33,11 @@ type Config struct {
 	ChargebackDelay time.Duration
 	RespondWithin   time.Duration
 	DecisionDelay   time.Duration
+	// Settlement: the business period a file covers, how long after the period ends its file is
+	// ready, and each bank's acquirer fee on captures in basis points.
+	SettlementPeriod time.Duration
+	FileDelay        time.Duration
+	AcquirerFees     map[string]int64
 }
 
 type Profile struct {
@@ -106,7 +111,10 @@ type charge struct {
 }
 
 type capture struct {
-	amount   money.Amount
+	amount    money.Amount
+	reference string
+	// at is when the bank approved the charge, which decides its settlement period.
+	at       time.Time
 	refunded int64
 	// disputed is what chargebacks took back and still hold: open cases and lost ones. A won or
 	// withdrawn case gives its amount back.
@@ -125,6 +133,9 @@ type bank struct {
 	captures map[string]*capture
 	cases    map[string]*chargebackCase
 	notices  []Notice
+	// refunded lists completed refunds in order, for settlement files.
+	refunded []refundItem
+	faults   []fault
 }
 
 type Server struct {
@@ -134,10 +145,13 @@ type Server struct {
 
 	epoch string
 
-	mu      sync.Mutex
-	scripts map[string][]string
-	banks   map[string]*bank
-	planned []plannedChargeback
+	mu        sync.Mutex
+	scripts   map[string][]string
+	banks     map[string]*bank
+	planned   []plannedChargeback
+	synthetic map[fileKey]syntheticFile
+	payouts   map[string]PayoutResponse
+	failing   map[string]bool
 }
 
 func New(cfg Config, reg prometheus.Registerer) *Server {
@@ -151,9 +165,15 @@ func New(cfg Config, reg prometheus.Registerer) *Server {
 			Name: "bank_sim_requests_total",
 			Help: "Requests to the simulated banks by bank, operation and result status.",
 		}, []string{"bank", "operation", "status"}),
-		epoch:   uuid.NewString(),
-		scripts: map[string][]string{},
-		banks:   map[string]*bank{},
+		epoch:     uuid.NewString(),
+		scripts:   map[string][]string{},
+		banks:     map[string]*bank{},
+		synthetic: map[fileKey]syntheticFile{},
+		payouts:   map[string]PayoutResponse{},
+		failing:   map[string]bool{},
+	}
+	if s.cfg.SettlementPeriod <= 0 {
+		s.cfg.SettlementPeriod = 24 * time.Hour
 	}
 	for _, name := range cfg.Banks {
 		s.banks[name] = &bank{
@@ -176,6 +196,7 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/test/banks", s.listBanks)
 	mux.HandleFunc("PUT /v1/test/banks/{bank}/mode", s.setMode)
 	s.chargebackRoutes(mux)
+	s.settlementRoutes(mux)
 }
 
 // Published test PANs.
@@ -285,7 +306,7 @@ func (s *Server) newCharge(b *bank, req ChargeRequest) (*charge, bool) {
 	switch outcome {
 	case "approved", "slow":
 		c.result = ChargeResponse{Status: "approved", BankRef: "br_" + uuid.NewString()}
-		b.captures[c.result.BankRef] = &capture{amount: req.Amount}
+		b.captures[c.result.BankRef] = &capture{amount: req.Amount, reference: req.Reference, at: c.readyAt}
 		s.planChargeback(b, req.AttemptID, c)
 	default:
 		c.result = ChargeResponse{Status: "declined", DeclineCode: outcome}
@@ -405,7 +426,7 @@ func (s *Server) refund(w http.ResponseWriter, r *http.Request) {
 	}
 	result, seen := b.refunds[req.RefundID]
 	if !seen {
-		result = decideRefund(b, req)
+		result = decideRefund(b, req, s.now())
 		b.refunds[req.RefundID] = result
 	}
 	s.mu.Unlock()
@@ -418,7 +439,7 @@ func (s *Server) refund(w http.ResponseWriter, r *http.Request) {
 }
 
 // decideRefund runs under s.mu.
-func decideRefund(b *bank, req RefundRequest) RefundResponse {
+func decideRefund(b *bank, req RefundRequest, now time.Time) RefundResponse {
 	c, ok := b.captures[req.BankRef]
 	if !ok || !req.Amount.IsPositive() || req.Amount.Currency != c.amount.Currency ||
 		req.Amount.Minor > c.amount.Minor-c.refunded {
@@ -428,6 +449,7 @@ func decideRefund(b *bank, req RefundRequest) RefundResponse {
 		return RefundResponse{Status: "failed", FailureCode: "charged_back"}
 	}
 	c.refunded += req.Amount.Minor
+	b.refunded = append(b.refunded, refundItem{id: req.RefundID, reference: c.reference, amount: req.Amount, at: now})
 	return RefundResponse{Status: "completed", BankRef: "rf_" + uuid.NewString()}
 }
 

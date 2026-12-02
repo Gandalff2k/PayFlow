@@ -158,9 +158,9 @@ func (c Ledger) Release(ctx context.Context, disputeID uuid.UUID) error {
 	return c.do(ctx, "ledger release", http.MethodPost, "/v1/disputes/"+disputeID.String()+"/release", nil, nil, nil)
 }
 
-func (c Ledger) Debit(ctx context.Context, disputeID uuid.UUID, bank string, fee money.Amount) error {
+func (c Ledger) Debit(ctx context.Context, disputeID uuid.UUID, bank, caseID string, fee money.Amount) error {
 	return c.do(ctx, "ledger debit", http.MethodPost, "/v1/disputes/"+disputeID.String()+"/debit", nil,
-		map[string]any{"bank": bank, "fee": fee}, nil)
+		map[string]any{"bank": bank, "case_id": caseID, "fee": fee}, nil)
 }
 
 type Notice struct {

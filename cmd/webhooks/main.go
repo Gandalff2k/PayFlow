@@ -47,6 +47,8 @@ func initWebhooks(ctx context.Context, env platform.Env) (platform.Components, e
 			contracts.TopicPaymentsEvents: dlq(contracts.TopicPaymentsEvents),
 			contracts.TopicBillingEvents:  dlq(contracts.TopicBillingEvents),
 			contracts.TopicDisputesEvents: dlq(contracts.TopicDisputesEvents),
+			// settlement.discrepancy_found shares the topic and is ignored: it belongs to no merchant.
+			contracts.TopicSettlementEvents: dlq(contracts.TopicSettlementEvents),
 		},
 		MaxAttempts:    5,
 		BaseBackoff:    200 * time.Millisecond,

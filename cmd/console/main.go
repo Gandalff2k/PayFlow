@@ -24,6 +24,7 @@ func main() {
 				"trafficgen":   config.String("TRAFFICGEN_URL", "http://localhost:18094"),
 				"vault":        config.String("VAULT_URL", "http://localhost:18095"),
 				"disputes":     config.String("DISPUTES_URL", "http://localhost:18096"),
+				"settlement":   config.String("SETTLEMENT_URL", "http://localhost:18098"),
 			})
 			if err != nil {
 				return app.Components{}, err

@@ -20,6 +20,9 @@ scrape_configs:
   - job_name: disputes
     static_configs:
       - targets: ["disputes-1:8080", "disputes-2:8080"]
+  - job_name: settlement
+    static_configs:
+      - targets: ["settlement-1:8080", "settlement-2:8080"]
   - job_name: vault
     static_configs:
       - targets: ["vault:8080"]
