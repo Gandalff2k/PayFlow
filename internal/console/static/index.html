@@ -48,6 +48,7 @@
     <button data-tab="webhooks">Webhooks</button>
     <button data-tab="banks">Banks</button>
     <button data-tab="fraud">Fraud</button>
+    <button data-tab="rules">Rules</button>
     <button data-tab="disputes">Disputes</button>
     <button data-tab="settlement">Settlement</button>
   </nav>
@@ -70,6 +71,7 @@
           <option value="sim:00">simulator card — a new approving card each time</option>
           <option value="sim:06">simulator card — approved, then a fraud chargeback (lost if contested)</option>
           <option value="sim:07">simulator card — approved, then a "not received" chargeback (won if contested)</option>
+          <option value="sim:10">simulator card — the issuer requires 3DS (step-up challenge)</option>
           <option value="script:do_not_honor,approved">scripted: bank_a declines, bank_b approves (failover)</option>
           <option value="script:slow,approved">scripted: approves after the timeout (inquiry captures it)</option>
           <option value="script:lost,approved">scripted: lost, the bank never receives it (reversal)</option>
@@ -83,7 +85,7 @@
       <div><label>Customer IP</label><input id="cust-ip" value="203.0.113.7"></div>
       <div><label>Device id</label><input id="cust-device" value="dev_console"></div>
     </div>
-    <p class="muted">Antifraud declines the 4th distinct card from one device (or the 6th from one IP) within 10 minutes.</p>
+    <p class="muted">Antifraud declines the 4th distinct card from one device (or the 6th from one IP) within 10 minutes. Merchant <code>m_shop_3ds</code> challenges every payment with 3DS.</p>
     <label>Description</label><input id="description" value="Order 42">
     <button class="primary" id="pay">Pay</button>
     <p class="muted">Each submit gets a new Idempotency-Key (a double click reuses it); "Replay last" resends the previous one.</p>
@@ -100,6 +102,14 @@
 
   <section id="tab-detail" class="card hidden">
     <div id="detail"></div>
+    <div id="threeds" class="hidden">
+      <h3>3DS challenge (you are the customer)</h3>
+      <p class="muted">The code is what the cardholder's phone would get. Answer it, or a wrong one, then confirm as the merchant would when the customer comes back. Do nothing, and the deadline sweep declines it (or charges it, if it was passed).</p>
+      <button class="primary" id="3ds-pass">Enter the right code</button>
+      <button class="primary" id="3ds-fail" style="background:var(--bad)">Enter a wrong code</button>
+      <button class="primary" id="3ds-confirm" style="background:var(--muted)">Confirm</button>
+      <pre id="3ds-result" class="hidden"></pre>
+    </div>
     <h3>Refund</h3>
     <div class="row">
       <div><label>Amount (empty = the rest)</label><input id="refund-amount" type="number" min="1"></div>
@@ -124,7 +134,8 @@
       <h3>Traffic generator</h3>
       <table><thead><tr><th>Scenario</th><th>Label</th><th>Rate (payments/s)</th><th></th></tr></thead><tbody id="scenarios"></tbody></table>
       <p class="muted">legit: 1000 customers alternating between m_shop (failover) and m_shop_nofo (no failover).
-        card_testing: bursts of 15 new cards from one device and IP. Live quality numbers are on the Grafana dashboard.</p>
+        card_testing: bursts of 15 new cards from one device and IP. fraud_ring: a new device and stolen card each time, a few shared emails.
+        *_3ds and *_risk: the same traffic on m_shop_3ds (3DS always) and m_shop_risk (3DS in the challenge band). Live quality numbers are on the Grafana dashboard.</p>
     </div>
     <div class="card">
       <h3>Blocklist</h3>
@@ -139,8 +150,43 @@
     </div>
     <div class="card">
       <h3>Latest decisions for this merchant</h3>
-      <div class="table-wrap"><table><thead><tr><th>Time</th><th>Decision</th><th>Rules</th><th>Card fingerprint</th><th>Device</th><th>IP</th><th>Cards (device / ip)</th><th>Latency</th><th>Payment</th></tr></thead>
+      <div class="table-wrap"><table><thead><tr><th>Time</th><th>Decision</th><th>Score</th><th>Shadow</th><th>Rules</th><th>Card fingerprint</th><th>Device</th><th>IP</th><th>Cards (device / ip)</th><th>Latency</th><th>Payment</th></tr></thead>
       <tbody id="decisions"></tbody></table></div>
+    </div>
+  </section>
+
+  <section id="tab-rules" class="hidden">
+    <div class="card">
+      <h3>Rule versions</h3>
+      <p class="muted">A new version starts in shadow: evaluated on every check, recorded, never deciding. It can be activated after <span id="min-shadow">?</span> checks; the version it replaces is retired. Precision and recall need labels: <code>make fraud-report</code>.</p>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Rule</th><th>Version</th><th>Mode</th><th>Kind</th><th>Params</th><th>Action</th><th>Applies to</th><th>Checks seen</th><th>Hits</th><th></th></tr></thead>
+        <tbody id="rules"></tbody>
+      </table></div>
+      <pre id="rule-result" class="hidden"></pre>
+    </div>
+    <div class="card">
+      <h3>New version (in shadow)</h3>
+      <div class="row">
+        <div><label>Rule id</label><input id="rule-id" value="device_declines"></div>
+        <div><label>Kind</label><select id="rule-kind"><option>velocity</option><option>list</option><option>amount</option><option>link</option></select></div>
+        <div><label>Action</label><select id="rule-action"><option>score</option><option>decline</option></select></div>
+        <div><label>Weight (score rules)</label><input id="rule-weight" type="number" min="0" max="100" value="40"></div>
+        <div><label>Applies to</label><select id="rule-applies"><option>all</option><option>cit</option><option>mit</option></select></div>
+      </div>
+      <label>Params (JSON)</label><input id="rule-params" value='{"key": "device", "count": "declines", "window": "10m", "threshold": 2}'>
+      <p class="muted">velocity: key card|device|ip|email, count distinct_cards|attempts|declines, window, threshold (fires above it) · list: entities · amount: currency, threshold_minor · link: max_hops 1..2</p>
+      <label>Note</label><input id="rule-note" value="">
+      <button class="primary" id="rule-create">Create in shadow</button>
+    </div>
+    <div class="card">
+      <h3>Scoring</h3>
+      <p class="muted">Score = sum of the weights of the score rules that fired (max 100). At or above decline_at: decline. At or above challenge_at: 3DS for a merchant with the risk policy (m_shop_risk), approve otherwise.</p>
+      <div class="row">
+        <div><label>challenge_at</label><input id="sc-challenge" type="number" min="1" max="100"></div>
+        <div><label>decline_at</label><input id="sc-decline" type="number" min="1" max="100"></div>
+      </div>
+      <button class="primary" id="sc-save">Save thresholds</button>
     </div>
   </section>
 
@@ -222,14 +268,26 @@
             <option value="4000000000009995">4000 0000 0000 9995 — soft declines</option>
             <option value="4000000000009979">4000 0000 0000 9979 — hard decline</option>
             <option value="sim:06">simulator card — paid, then a fraud chargeback (cancels on loss)</option>
+            <option value="sim:08">payday card — pays while its balance covers the plan, funded every 60 s</option>
+            <option value="sim:09">cooldown card — declined, then paid a simulated day later</option>
           </select></div>
       </div>
       <button class="primary" id="create-sub">Subscribe</button>
       <pre id="sub-result" class="hidden"></pre>
     </div>
+    <div class="card">
+      <h3>Retry strategies (H2)</h3>
+      <p class="muted">Renewals whose first attempt was declined, by the subscription's retry group. Recovered = captured by a retry. Open periods still wait for a retry and are left out of the rates.</p>
+      <div class="row"><div><label>Customer prefix (trafficgen: payday-, cooldown-, broke-, good-, hard-)</label><input id="retry-prefix" value=""></div></div>
+      <button class="primary" id="retry-refresh">Refresh</button>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Strategy</th><th>Currency</th><th>Failed</th><th>Recovered</th><th>Recovery rate</th><th>Retries</th><th>Retries / recovery</th><th>Median time to recover</th><th>Open</th></tr></thead>
+        <tbody id="retry-report"></tbody>
+      </table></div>
+    </div>
     <div class="card table-wrap">
       <table>
-        <thead><tr><th>Created</th><th>Status</th><th>Amount</th><th>Paid periods</th><th>Next renewal</th><th>Id</th></tr></thead>
+        <thead><tr><th>Created</th><th>Status</th><th>Retry group</th><th>Amount</th><th>Paid periods</th><th>Next renewal</th><th>Id</th></tr></thead>
         <tbody id="subs"></tbody>
       </table>
     </div>
@@ -290,10 +348,11 @@ function show(tab) {
   if (tab === "list") { loadList(); timer = setInterval(loadList, 2000); }
   if (tab === "balances") { loadBalances(); timer = setInterval(loadBalances, 2000); }
   if (tab === "detail") { timer = setInterval(() => loadDetail(current), 2000); }
-  if (tab === "subs") { loadPlans(); loadSubs(); timer = setInterval(loadSubs, 2000); }
+  if (tab === "subs") { loadPlans(); loadSubs(); loadRetryReport(); timer = setInterval(loadSubs, 2000); }
   if (tab === "webhooks") { loadWebhooks(); timer = setInterval(loadWebhooks, 2000); }
   if (tab === "banks") loadBanks();
   if (tab === "fraud") { loadFraud(); timer = setInterval(loadFraud, 2000); }
+  if (tab === "rules") { loadRules(); loadScoring(); timer = setInterval(loadRules, 2000); }
   if (tab === "disputes") { loadDisputes(); timer = setInterval(loadDisputes, 2000); }
   if (tab === "settlement") { loadSettlement(); timer = setInterval(loadSettlement, 3000); }
 }
@@ -378,7 +437,8 @@ async function loadDetail(id) {
     <p class="mono">${esc(p.id)}</p>
     <p>Fee ${esc(fmt(p.fee))} · Refunded ${esc(fmt(p.refunded))}${p.decline ? " · Decline " + esc(p.decline.category + "/" + p.decline.code) : ""}</p>
     <p>Card: ${p.card ? esc(p.card.brand + " ••••" + p.card.last4) : "—"}</p>
-    <p>Risk: ${p.risk ? esc(p.risk.decision + (p.risk.rules ? " (" + p.risk.rules.join(", ") + ")" : "") + (p.risk.unavailable ? " — antifraud did not answer, merchant policy applied" : "")) : "—"}</p>
+    <p>3DS: ${p.three_ds ? esc(p.three_ds.reason + " · " + (p.three_ds.result || "waiting for the customer")) : "—"}</p>
+    <p>Risk: ${p.risk ? esc(p.risk.decision + " · score " + (p.risk.score || 0) + (p.risk.rules ? " (" + p.risk.rules.join(", ") + ")" : "") + (p.risk.unavailable ? " — antifraud did not answer, merchant policy applied" : "")) : "—"}</p>
     <table><tr><th>Attempt</th><th>Bank</th><th>Status</th><th>Decline</th><th>Inquiries</th></tr>${p.attempts.map((a) =>
       `<tr><td class="mono">${esc(a.id)}</td><td>${esc(a.bank)}</td><td class="s-${a.status === "approved" ? "captured" : a.status === "declined" || a.status === "reversed" ? "declined" : "pending"}">${esc(a.status)}</td>
       <td>${a.decline ? esc(a.decline.category + "/" + a.decline.code) : ""}</td><td>${esc(a.inquiries)}</td></tr>`).join("")}</table>
@@ -386,10 +446,31 @@ async function loadDetail(id) {
       `<tr><td class="mono">${esc(r.id)}</td><td class="s-${esc(r.status)}">${esc(r.status)}</td><td>${esc(fmt(r.amount))}</td></tr>`).join("") + "</table>" : ""}
     ${p.disputes ? "<table><tr><th>Dispute</th><th>Status</th><th>Amount</th></tr>" + p.disputes.map((d) =>
       `<tr><td class="mono">${esc(d.id)}</td><td class="s-${d.status === "won" ? "captured" : d.status === "lost" ? "declined" : "pending"}">${esc(d.status)}</td><td>${esc(fmt(d.amount))}</td></tr>`).join("") + "</table>" : ""}`;
+  $("threeds").classList.toggle("hidden", !p.next_action);
+  currentChallenge = p.next_action ? p.next_action.challenge_id : null;
   $("timeline").innerHTML = p.timeline.map((e) => `
     <li><strong>${esc(e.version)}. ${esc(e.type)}</strong> <span class="muted">${esc(new Date(e.recorded_at).toLocaleTimeString())}</span>
     <pre>${esc(JSON.stringify(e.data, null, 2))}</pre></li>`).join("");
 }
+
+let currentChallenge = null;
+async function answerChallenge(right) {
+  if (!currentChallenge) return;
+  let otp = "000000x";
+  if (right) otp = (await api(`/api/bank-sim/v1/test/acs/challenges/${currentChallenge}/otp`)).body.otp;
+  const res = await api(`/api/bank-sim/acs/v1/challenges/${currentChallenge}/answer`, { method: "POST", body: JSON.stringify({ otp }) });
+  $("3ds-result").classList.remove("hidden");
+  $("3ds-result").textContent = res.status + "\n" + JSON.stringify(res.body, null, 2);
+}
+$("3ds-pass").onclick = () => answerChallenge(true);
+$("3ds-fail").onclick = () => answerChallenge(false);
+$("3ds-confirm").onclick = async () => {
+  if (!current) return;
+  const res = await api(`/api/payments/v1/payments/${current}/confirm`, { method: "POST" });
+  $("3ds-result").classList.remove("hidden");
+  $("3ds-result").textContent = res.status + "\n" + JSON.stringify(res.body, null, 2);
+  loadDetail(current);
+};
 
 $("refund").onclick = async () => {
   if (!current) return;
@@ -498,7 +579,8 @@ async function loadFraud() {
   if (d.status === 200) {
     $("decisions").innerHTML = d.body.decisions.map((x) => `
       <tr><td>${esc(new Date(x.created_at).toLocaleTimeString())}</td>
-      <td class="s-${x.decision === "approve" ? "captured" : "declined"}">${esc(x.decision)}</td>
+      <td class="s-${x.decision === "approve" ? "captured" : x.decision === "challenge" ? "pending" : "declined"}">${esc(x.decision)}</td>
+      <td>${esc(x.score)}</td><td>${esc(x.shadow_decision || "")}</td>
       <td>${esc(x.rules.join(", "))}</td><td class="mono" title="${esc(x.card_token)}">${esc(x.card_fingerprint || x.card_token)}</td><td class="mono">${esc(x.device_id || "")}</td>
       <td class="mono">${esc(x.ip || "")}</td><td>${esc(x.device_cards)} / ${esc(x.ip_cards)}</td>
       <td>${esc((x.latency_us / 1000).toFixed(1))} ms</td><td class="mono">${esc(x.payment_id)}</td></tr>`).join("");
@@ -508,6 +590,50 @@ $("bl-add").onclick = async () => {
   const body = { kind: $("bl-kind").value, value: $("bl-value").value, reason: $("bl-reason").value };
   await api("/api/antifraud/v1/blocklist", { method: "POST", body: JSON.stringify(body) });
   loadFraud();
+};
+
+async function loadRules() {
+  const res = await api("/api/antifraud/v1/rules");
+  if (res.status !== 200) return;
+  $("min-shadow").textContent = res.body.min_shadow_checks;
+  $("rules").innerHTML = res.body.rules.map((r) => `
+    <tr><td>${esc(r.rule_id)}</td><td>${esc(r.version)}</td>
+    <td class="s-${r.mode === "active" ? "captured" : r.mode === "shadow" ? "pending" : "declined"}">${esc(r.mode)}</td>
+    <td>${esc(r.kind)}</td><td class="mono">${esc(JSON.stringify(r.params))}</td>
+    <td>${esc(r.action)}${r.action === "score" ? " " + esc(r.weight) : ""}</td><td>${esc(r.applies_to)}</td>
+    <td>${esc(r.checks_seen)}</td><td>${esc(r.hits)}</td>
+    <td>${r.mode === "shadow" ? `<button data-act="activate" data-id="${esc(r.rule_id)}" data-v="${esc(r.version)}">Activate</button>` : ""}
+        ${r.mode !== "retired" ? `<button data-act="retire" data-id="${esc(r.rule_id)}" data-v="${esc(r.version)}">Retire</button>` : ""}</td></tr>`).join("");
+  for (const btn of document.querySelectorAll("#rules button")) btn.onclick = async () => {
+    const out = await api(`/api/antifraud/v1/rules/${encodeURIComponent(btn.dataset.id)}/versions/${btn.dataset.v}/${btn.dataset.act}`, { method: "POST" });
+    $("rule-result").classList.remove("hidden");
+    $("rule-result").textContent = out.status + "\n" + JSON.stringify(out.body, null, 2);
+    loadRules();
+  };
+}
+$("rule-create").onclick = async () => {
+  let params;
+  try { params = JSON.parse($("rule-params").value); } catch (e) {
+    $("rule-result").classList.remove("hidden"); $("rule-result").textContent = "params: " + e.message; return;
+  }
+  const body = { rule_id: $("rule-id").value, kind: $("rule-kind").value, params, action: $("rule-action").value,
+                 weight: Number($("rule-weight").value), applies_to: $("rule-applies").value, note: $("rule-note").value };
+  const out = await api("/api/antifraud/v1/rules", { method: "POST", body: JSON.stringify(body) });
+  $("rule-result").classList.remove("hidden");
+  $("rule-result").textContent = out.status + "\n" + JSON.stringify(out.body, null, 2);
+  loadRules();
+};
+async function loadScoring() {
+  const res = await api("/api/antifraud/v1/scoring");
+  if (res.status !== 200) return;
+  $("sc-challenge").value = res.body.challenge_at;
+  $("sc-decline").value = res.body.decline_at;
+}
+$("sc-save").onclick = async () => {
+  const out = await api("/api/antifraud/v1/scoring", { method: "PUT",
+    body: JSON.stringify({ challenge_at: Number($("sc-challenge").value), decline_at: Number($("sc-decline").value) }) });
+  $("rule-result").classList.remove("hidden");
+  $("rule-result").textContent = out.status + "\n" + JSON.stringify(out.body, null, 2);
 };
 
 async function loadBanks() {
@@ -602,12 +728,26 @@ async function loadSubs() {
   if (res.status !== 200) return;
   $("subs").innerHTML = res.body.subscriptions.map((s) => `
     <tr class="click" data-id="${esc(s.id)}">
-      <td>${esc(time(s.created_at))}</td><td class="s-${esc(s.status)}">${esc(s.status)}</td>
+      <td>${esc(time(s.created_at))}</td><td class="s-${esc(s.status)}">${esc(s.status)}</td><td>${esc(s.retry_strategy)}</td>
       <td>${esc(fmt(s.amount))} / ${esc(s.interval_count)} ${esc(s.interval)}</td><td>${esc(s.paid_periods)}</td>
       <td>${esc(time(s.next_renewal_at))}</td><td class="mono">${esc(s.id)}</td></tr>`).join("");
   for (const tr of document.querySelectorAll("#subs tr")) tr.onclick = () => { currentSub = tr.dataset.id; loadSub(); };
   if (currentSub) loadSub();
 }
+
+async function loadRetryReport() {
+  const res = await api("/api/billing/v1/retry-report?customer_prefix=" + encodeURIComponent($("retry-prefix").value));
+  if (res.status !== 200) return;
+  const pct = (x) => (100 * x).toFixed(1) + " %";
+  $("retry-report").innerHTML = res.body.groups.map((g) => `
+    <tr><td>${esc(g.strategy)}</td><td>${esc(g.currency)}</td>
+    <td>${esc(g.failed_periods)} (${esc(g.failed_amount_minor)})</td><td>${esc(g.recovered_periods)} (${esc(g.recovered_amount_minor)})</td>
+    <td>${esc(pct(g.recovery_rate))}</td><td>${esc(g.retries)}</td>
+    <td>${g.retries_per_recovery == null ? "—" : esc(g.retries_per_recovery.toFixed(2))}</td>
+    <td>${g.median_seconds_to_recover == null ? "—" : esc(g.median_seconds_to_recover.toFixed(1) + " s")}</td>
+    <td>${esc(g.open_periods)}</td></tr>`).join("");
+}
+$("retry-refresh").onclick = loadRetryReport;
 
 async function loadSub() {
   const res = await api("/api/billing/v1/subscriptions/" + currentSub);

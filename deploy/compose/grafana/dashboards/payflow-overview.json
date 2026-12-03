@@ -1376,6 +1376,387 @@
         }
       },
       "description": "paid, failed (the rail rejected it, the money is back in available) or nothing (no available balance by the time of the reserve)."
+    },
+    {
+      "type": "row",
+      "title": "Smart retries and 3DS",
+      "id": 38,
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 77
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Recovered revenue by retry strategy (H2)",
+      "id": 39,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 0,
+        "y": 78
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (strategy) (increase(billing_recovered_minor_total[10m])) / sum by (strategy) (increase(billing_failed_minor_total[10m]))",
+          "legendFormat": "{{strategy}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      },
+      "description": "Amount a retry captured over the amount whose first attempt was declined, last 10 minutes. Equal retry counts per period; the strategies differ in timing only. billing's GET /v1/retry-report has the exact numbers."
+    },
+    {
+      "type": "timeseries",
+      "title": "Retries by strategy and outcome",
+      "id": 40,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 6,
+        "y": 78
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (strategy, outcome) (rate(billing_retries_total[2m])) * 60",
+          "legendFormat": "{{strategy}} {{outcome}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      },
+      "description": "Retry attempts per minute. A smart insufficient_funds retry waits for the next payday, so its captures come in bursts."
+    },
+    {
+      "type": "timeseries",
+      "title": "3DS challenges",
+      "id": 41,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 12,
+        "y": 78
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (reason, result) (rate(payments_3ds_total[2m])) * 60",
+          "legendFormat": "{{reason}} {{result}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(payments_3ds_duration_seconds_bucket[5m])))",
+          "legendFormat": "median time on the challenge s",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      },
+      "description": "Challenges per minute by why they were asked for (risk: antifraud, issuer: SCA decline) and how they ended."
+    },
+    {
+      "type": "timeseries",
+      "title": "Conversion with and without 3DS (H5 baseline)",
+      "id": 42,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 18,
+        "y": 78
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (scenario, outcome) (rate(trafficgen_payments_total{scenario=~\"legit|legit_3ds|stolen_cards|stolen_cards_3ds\"}[2m])) * 60",
+          "legendFormat": "{{scenario}} {{outcome}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      },
+      "description": "The same customers and fraudsters on m_shop (no 3DS) and on m_shop_3ds (3DS on every payment)."
+    },
+    {
+      "type": "row",
+      "title": "Antifraud v2: rules as data",
+      "id": 43,
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 86
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Rule versions fired, active vs shadow",
+      "id": 44,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 0,
+        "y": 87
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (rule, version, mode) (rate(antifraud_rule_fired_total[2m])) * 60",
+          "legendFormat": "{{rule}} v{{version}} {{mode}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      },
+      "description": "Per minute. A shadow version fires without deciding; compare it with the version it would replace before activating. Precision and recall: make fraud-report."
+    },
+    {
+      "type": "timeseries",
+      "title": "Decisions and score",
+      "id": 45,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 6,
+        "y": 87
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (decision) (rate(antifraud_checks_total[2m])) * 60",
+          "legendFormat": "{{decision}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(antifraud_score_bucket[5m])))",
+          "legendFormat": "score p95",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      },
+      "description": "Checks per minute by decision, and the 95th percentile of the score."
+    },
+    {
+      "type": "timeseries",
+      "title": "Check latency and reloads",
+      "id": 46,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 12,
+        "y": 87
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(antifraud_check_duration_seconds_bucket[2m]))) * 1000",
+          "legendFormat": "Check p99 ms (budget 50)",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "max by (instance) (antifraud_ruleset_version)",
+          "legendFormat": "ruleset version {{instance}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        },
+        {
+          "refId": "C",
+          "expr": "sum(increase(antifraud_link_fanout_capped_total[5m]))",
+          "legendFormat": "link searches capped (5m)",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      },
+      "description": "Both replicas must show the same ruleset version within a second of a change."
+    },
+    {
+      "type": "timeseries",
+      "title": "fraud_ring and the link rule",
+      "id": 47,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 18,
+        "y": 87
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (outcome) (rate(trafficgen_payments_total{scenario=\"fraud_ring\"}[2m])) * 60",
+          "legendFormat": "{{outcome}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(antifraud_rule_fired_total{rule=\"link_to_blocked\"}[2m])) * 60",
+          "legendFormat": "link_to_blocked fired",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      },
+      "description": "A new device and card every payment: only the shared email links it to a blocked card once the first disputes are lost."
     }
   ],
   "editable": true

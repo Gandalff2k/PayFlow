@@ -108,6 +108,15 @@ x-antifraud: &antifraud
     DATABASE_URL: postgres://payflow:payflow@postgres:5432/antifraud?sslmode=disable
     REDIS_URL: redis://redis:6379/0
     KAFKA_BROKERS: kafka:9092
+    # 3DS on every customer-initiated payment of m_shop_3ds (stage 8 baseline for H5), and only
+    # in the score's challenge band for m_shop_risk (stage 9).
+    ANTIFRAUD_3DS_POLICY: m_shop_3ds=always;m_shop_risk=risk
+    # Rules as data (stage 9): replicas poll the ruleset version; a shadow version needs this many
+    # checks before it can be activated (about 8 s of smoke's 40/s legit traffic).
+    ANTIFRAUD_RULES_POLL: 500ms
+    ANTIFRAUD_SHADOW_MIN_CHECKS: "300"
+    ANTIFRAUD_LINK_TTL: 30m
+    ANTIFRAUD_LINK_FANOUT: "50"
   depends_on:
     antifraud-migrate:
       condition: service_completed_successfully
@@ -281,6 +290,7 @@ services:
         $$topics --bootstrap-server kafka:9092 --create --if-not-exists --topic settlement.events \
           --partitions 12 --config retention.ms=2592000000
         for dlq in payments.events.dlq.ledger payments.events.dlq.billing payments.events.dlq.webhooks \
+                   payments.events.dlq.antifraud-declines \
                    billing.events.dlq.payments billing.events.dlq.webhooks \
                    disputes.events.dlq.payments-disputes disputes.events.dlq.antifraud-disputes \
                    disputes.events.dlq.billing disputes.events.dlq.webhooks \
@@ -537,12 +547,17 @@ services:
       HTTP_ADDR: ":8080"
       PAYMENTS_URLS: http://payments-1:8080,http://payments-2:8080
       VAULT_URL: http://vault:8080
+      BILLING_URL: http://billing-1:8080
+      # The customer on a 3DS challenge reads the code from bank-sim (stage 8).
+      BANKSIM_URL: http://bank-sim:8080
     ports:
       - "18094:8080"
     depends_on:
       - payments-1
       - payments-2
       - vault
+      - billing-1
+      - bank-sim
     restart: unless-stopped
 
   merchant-sim:

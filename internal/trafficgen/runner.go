@@ -5,9 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net/http"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,8 +22,17 @@ import (
 type Config struct {
 	PaymentsURLs []string
 	VaultURL     string
-	MaxInFlight  int
-	Timeout      time.Duration
+	BillingURL   string
+	// BankSimURL is where a customer on a 3DS challenge reads the code "sent by SMS" and answers.
+	BankSimURL string
+	// A legit customer on a challenge leaves with probability ThreeDSAbandon; one who passed
+	// never comes back to the merchant with probability ThreeDSNoReturn.
+	ThreeDSAbandon  float64
+	ThreeDSNoReturn float64
+	ThreeDSThink    time.Duration
+	Seed            uint64
+	MaxInFlight     int
+	Timeout         time.Duration
 }
 
 // Runner sends each scenario's payments at its own rate. Rates change at run time; 0 stops a
@@ -44,6 +56,29 @@ type Runner struct {
 	savedMu sync.Mutex
 	// saved holds each returning customer's token by card, like a merchant's saved card.
 	saved map[string]string
+	// plans holds each subscription merchant's plan id once created.
+	plans map[string]string
+
+	rngMu sync.Mutex
+	rng   *rand.Rand
+
+	labelsMu sync.Mutex
+	// labels is the ground truth of every payment created since start, for the rule report. It
+	// grows with the run: a 10-minute demo is a few thousand rows.
+	labels []Labelled
+}
+
+type Labelled struct {
+	PaymentID string    `json:"payment_id"`
+	Scenario  string    `json:"scenario"`
+	Label     string    `json:"label"`
+	At        time.Time `json:"at"`
+}
+
+func (r *Runner) Labels() []Labelled {
+	r.labelsMu.Lock()
+	defer r.labelsMu.Unlock()
+	return append([]Labelled(nil), r.labels...)
 }
 
 type running struct {
@@ -58,6 +93,8 @@ func NewRunner(cfg Config, scenarios []Scenario, log *slog.Logger, reg prometheu
 		inFlight:  make(chan struct{}, cfg.MaxInFlight),
 		scenarios: map[string]*running{},
 		saved:     map[string]string{},
+		plans:     map[string]string{},
+		rng:       rand.New(rand.NewPCG(cfg.Seed, 5)), //nolint:gosec // seeded on purpose: the same seed must give the same customers
 		payments: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "trafficgen_payments_total", Help: "Payments sent, by scenario, merchant, ground-truth label and outcome.",
 		}, []string{"scenario", "merchant", "label", "outcome"}),
@@ -154,7 +191,12 @@ func (r *Runner) loop(ctx context.Context, s Scenario, interval time.Duration) {
 		p := s.Next()
 		r.wg.Go(func() {
 			defer func() { <-r.inFlight }()
-			outcome := r.send(context.WithoutCancel(ctx), p)
+			var outcome string
+			if p.Subscribe {
+				outcome = r.subscribe(context.WithoutCancel(ctx), p)
+			} else {
+				outcome = r.send(context.WithoutCancel(ctx), p, s.Name(), s.Label())
+			}
 			r.payments.WithLabelValues(s.Name(), p.MerchantID, s.Label(), outcome).Inc()
 		})
 	}
@@ -166,46 +208,192 @@ const (
 	OutcomeDeclinedBank  = "declined_bank"
 	OutcomeProcessing    = "processing"
 	OutcomeError         = "error"
+	OutcomeSubscribed    = "subscribed"
+	// 3DS: the customer left the challenge, failed it, or passed and never came back (the
+	// payment is then settled by payments' deadline sweep, not seen here).
+	OutcomeAbandoned   = "abandoned"
+	OutcomeDeclined3DS = "declined_3ds"
+	OutcomeNoReturn    = "no_return"
 )
 
-func (r *Runner) send(ctx context.Context, p Payment) string {
+func (r *Runner) send(ctx context.Context, p Payment, scenario, label string) string {
 	token, err := r.token(ctx, p)
 	if err != nil {
 		r.log.WarnContext(ctx, "tokenize failed", slog.Any("error", err))
 		return OutcomeError
 	}
-	body, err := json.Marshal(map[string]any{
+	body := map[string]any{
 		"amount":     map[string]any{"minor": p.AmountMinor, "currency": "USD"},
 		"card_token": token,
 		"customer":   p.Customer,
-	})
-	if err != nil {
+	}
+	var out paymentOut
+	status, err := r.call(ctx, http.MethodPost, r.paymentsURL()+"/v1/payments", p.MerchantID, uuid.NewString(), body, &out)
+	if err != nil || status >= 300 {
+		r.log.WarnContext(ctx, "payment request failed", slog.Int("status", status), slog.Any("error", err))
 		return OutcomeError
 	}
-	url := r.cfg.PaymentsURLs[r.next.Add(1)%uint64(len(r.cfg.PaymentsURLs))] + "/v1/payments"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
+	if out.ID != "" {
+		r.labelsMu.Lock()
+		r.labels = append(r.labels, Labelled{PaymentID: out.ID, Scenario: scenario, Label: label, At: time.Now().UTC()})
+		r.labelsMu.Unlock()
+	}
+	if out.Status == "requires_action" && out.NextAction != nil {
+		return r.challenge(ctx, p, label, out)
+	}
+	return out.classify()
+}
+
+type paymentOut struct {
+	ID      string `json:"id"`
+	Status  string `json:"status"`
+	Decline *struct {
+		Code string `json:"code"`
+	} `json:"decline"`
+	NextAction *struct {
+		ChallengeID string `json:"challenge_id"`
+	} `json:"next_action"`
+}
+
+func (o paymentOut) classify() string {
+	if o.Status == "declined" && o.Decline != nil && strings.HasPrefix(o.Decline.Code, "authentication_") {
+		return OutcomeDeclined3DS
+	}
+	return Classify(o.Status, o.Decline != nil && o.Decline.Code == "fraud_suspected")
+}
+
+func (r *Runner) paymentsURL() string {
+	return r.cfg.PaymentsURLs[r.next.Add(1)%uint64(len(r.cfg.PaymentsURLs))]
+}
+
+// challenge is the customer on the 3DS page. A legit customer reads the code from their phone
+// (bank-sim) and answers it, or leaves; a fraudster has the card, not the phone, so they try a
+// made-up code or leave. Then the customer comes back to the merchant, which confirms.
+func (r *Runner) challenge(ctx context.Context, p Payment, label string, created paymentOut) string {
+	r.rngMu.Lock()
+	leave, noReturn := r.rng.Float64(), r.rng.Float64()
+	think := time.Duration(r.rng.Int64N(int64(r.cfg.ThreeDSThink) + 1))
+	r.rngMu.Unlock()
+	if label == LabelLegit && leave < r.cfg.ThreeDSAbandon || label != LabelLegit && leave < 0.5 {
+		return OutcomeAbandoned
+	}
+	t := time.NewTimer(think)
+	select {
+	case <-ctx.Done():
+		t.Stop()
+		return OutcomeError
+	case <-t.C:
+	}
+	challengeURL := r.cfg.BankSimURL + "/acs/v1/challenges/" + created.NextAction.ChallengeID
+	otp := "000000x"
+	if label == LabelLegit {
+		var code struct {
+			OTP string `json:"otp"`
+		}
+		if status, err := r.call(ctx, http.MethodGet, r.cfg.BankSimURL+"/v1/test/acs/challenges/"+created.NextAction.ChallengeID+"/otp", "", "", nil, &code); err != nil || status != http.StatusOK {
+			return OutcomeError
+		}
+		otp = code.OTP
+	}
+	if status, err := r.call(ctx, http.MethodPost, challengeURL+"/answer", "", "", map[string]string{"otp": otp}, nil); err != nil || status != http.StatusOK {
 		return OutcomeError
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Merchant-Id", p.MerchantID)
-	req.Header.Set("Idempotency-Key", uuid.NewString())
+	if label == LabelLegit && noReturn < r.cfg.ThreeDSNoReturn {
+		return OutcomeNoReturn
+	}
+	var out paymentOut
+	status, err := r.call(ctx, http.MethodPost, r.paymentsURL()+"/v1/payments/"+created.ID+"/confirm", p.MerchantID, "", nil, &out)
+	if err != nil || status >= 300 {
+		return OutcomeError
+	}
+	return out.classify()
+}
+
+// call sends JSON (body may be nil) and decodes a 2xx answer into out (may be nil).
+func (r *Runner) call(ctx context.Context, method, url, merchantID, key string, body, out any) (int, error) {
+	var reader io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return 0, fmt.Errorf("encode: %w", err)
+		}
+		reader = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, url, reader)
+	if err != nil {
+		return 0, fmt.Errorf("request: %w", err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if merchantID != "" {
+		req.Header.Set("X-Merchant-Id", merchantID)
+	}
+	if key != "" {
+		req.Header.Set("Idempotency-Key", key)
+	}
 	resp, err := r.client.Do(req)
 	if err != nil {
-		r.log.WarnContext(ctx, "payment request failed", slog.Any("error", err))
-		return OutcomeError
+		return 0, fmt.Errorf("%s: %w", method, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	var out struct {
-		Status  string `json:"status"`
-		Decline *struct {
-			Code string `json:"code"`
-		} `json:"decline"`
+	if out != nil && resp.StatusCode < 300 {
+		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+			return resp.StatusCode, fmt.Errorf("decode: %w", err)
+		}
 	}
-	if resp.StatusCode >= 300 || json.NewDecoder(resp.Body).Decode(&out) != nil {
+	return resp.StatusCode, nil
+}
+
+// subscribe signs the customer up; billing charges the first period at once and renews on its own,
+// so the outcome here is only whether the subscription was created.
+func (r *Runner) subscribe(ctx context.Context, p Payment) string {
+	planID, err := r.plan(ctx, p.MerchantID)
+	if err != nil {
+		r.log.WarnContext(ctx, "plan failed", slog.Any("error", err))
 		return OutcomeError
 	}
-	return Classify(out.Status, out.Decline != nil && out.Decline.Code == "fraud_suspected")
+	token, err := r.token(ctx, p)
+	if err != nil {
+		r.log.WarnContext(ctx, "tokenize failed", slog.Any("error", err))
+		return OutcomeError
+	}
+	status, err := r.call(ctx, http.MethodPost, r.cfg.BillingURL+"/v1/subscriptions", p.MerchantID, uuid.NewString(),
+		map[string]any{"plan_id": planID, "customer_ref": p.CustomerRef, "card_token": token}, nil)
+	if err != nil || status != http.StatusCreated {
+		r.log.WarnContext(ctx, "subscription failed", slog.Int("status", status), slog.Any("error", err))
+		return OutcomeError
+	}
+	return OutcomeSubscribed
+}
+
+// plan creates the merchant's plan once; the fixed idempotency key makes a second runner, or a
+// restart, get the same plan back.
+func (r *Runner) plan(ctx context.Context, merchantID string) (string, error) {
+	r.savedMu.Lock()
+	id, ok := r.plans[merchantID]
+	r.savedMu.Unlock()
+	if ok {
+		return id, nil
+	}
+	var out struct {
+		ID string `json:"id"`
+	}
+	status, err := r.call(ctx, http.MethodPost, r.cfg.BillingURL+"/v1/plans", merchantID, fmt.Sprintf("trafficgen-plan-%d-%d", PlanMinutes, PlanAmountMinor),
+		map[string]any{
+			"name": "Monthly (compressed)", "amount": map[string]any{"minor": PlanAmountMinor, "currency": "USD"},
+			"interval": "minute", "interval_count": PlanMinutes,
+		}, &out)
+	if err != nil {
+		return "", err
+	}
+	if status != http.StatusCreated || out.ID == "" {
+		return "", fmt.Errorf("create plan: status %d", status)
+	}
+	r.savedMu.Lock()
+	r.plans[merchantID] = out.ID
+	r.savedMu.Unlock()
+	return out.ID, nil
 }
 
 func (r *Runner) token(ctx context.Context, p Payment) (string, error) {

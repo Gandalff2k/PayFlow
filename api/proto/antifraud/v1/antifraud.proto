@@ -44,16 +44,18 @@ message Customer {
 
 message CheckResponse {
   Decision decision = 1;
-  // Names of the rules that fired; empty on approve.
+  // Ids of the active rules that fired.
   repeated string rules = 2;
+  // Sum of the weights of the score rules that fired, 0..100 (stage 9).
+  int32 score = 3;
 }
 
 enum Decision {
   DECISION_UNSPECIFIED = 0;
   DECISION_APPROVE = 1;
   DECISION_DECLINE = 2;
-  // Reserved for manual review (stage 6); never returned in v1.
+  // Reserved for manual review; never returned.
   DECISION_REVIEW = 3;
-  // Reserved for 3DS (stage 8); never returned in v1.
+  // Ask the customer to pass 3DS (stage 8); only for customer-initiated payments.
   DECISION_CHALLENGE = 4;
 }

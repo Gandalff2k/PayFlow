@@ -62,12 +62,14 @@ func (c *Client) Check(ctx context.Context, req app.RiskRequest) (domain.Risk, e
 	}
 	switch resp.GetDecision() {
 	case antifraudv1.Decision_DECISION_APPROVE:
-		return domain.Risk{Decision: domain.RiskApprove}, nil
+		return domain.Risk{Decision: domain.RiskApprove, Score: int(resp.GetScore())}, nil
 	case antifraudv1.Decision_DECISION_DECLINE:
-		return domain.Risk{Decision: domain.RiskDecline, Rules: resp.GetRules()}, nil
+		return domain.Risk{Decision: domain.RiskDecline, Rules: resp.GetRules(), Score: int(resp.GetScore())}, nil
+	case antifraudv1.Decision_DECISION_CHALLENGE:
+		return domain.Risk{Decision: domain.RiskChallenge, Rules: resp.GetRules(), Score: int(resp.GetScore())}, nil
 	default:
-		// REVIEW and CHALLENGE arrive with stages 6 and 8; until payments handles them they are
-		// treated like no answer, so the merchant's fail policy decides.
+		// REVIEW is reserved for manual review, which payments does not handle; it is treated
+		// like no answer, so the merchant's fail policy decides.
 		return domain.Risk{}, fmt.Errorf("antifraud decision %s not supported yet", resp.GetDecision())
 	}
 }

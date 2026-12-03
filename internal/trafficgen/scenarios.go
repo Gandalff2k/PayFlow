@@ -14,8 +14,13 @@ const (
 	LabelLegit = "legit"
 	LabelFraud = "fraud"
 
-	MerchantShop         = "m_shop"
-	MerchantShopNoFailov = "m_shop_nofo"
+	MerchantShop          = "m_shop"
+	MerchantShopNoFailov  = "m_shop_nofo"
+	MerchantSubscriptions = "m_subs"
+	// MerchantShop3DS challenges every customer-initiated payment (antifraud's 3DS policy).
+	MerchantShop3DS = "m_shop_3ds"
+	// MerchantShopRisk challenges only payments in the score's challenge band (H5).
+	MerchantShopRisk = "m_shop_risk"
 )
 
 type Customer struct {
@@ -32,6 +37,10 @@ type Payment struct {
 	PAN         string
 	SavedCard   bool
 	Customer    Customer
+	// Subscribe makes the runner sign the customer up to the merchant's plan (AmountMinor every
+	// planMinutes) instead of paying once. CustomerRef is the merchant's name for the customer.
+	Subscribe   bool
+	CustomerRef string
 }
 
 // Simulator outcome codes (bank-sim reads the two digits after the prefix).
@@ -39,8 +48,11 @@ const (
 	outcomeApproved          = "00"
 	outcomeInsufficientFunds = "01"
 	outcomeDoNotHonor        = "02"
+	outcomeStolenCard        = "03"
 	// Approved, then charged back as fraud.
-	outcomeStolen = "06"
+	outcomeStolen   = "06"
+	outcomePayday   = "08"
+	outcomeCooldown = "09"
 	// Card testing serials start here, so they never meet a legit customer's card.
 	cardTestingSerials = 5_000_000
 )
@@ -200,6 +212,115 @@ func (s *StolenCards) Next() Payment {
 			Email:    fmt.Sprintf("thief%02d@example.net", device),
 			IP:       fmt.Sprintf("100.64.0.%d", device+1),
 			DeviceID: fmt.Sprintf("dev_st_%02d", device),
+		},
+	}
+}
+
+// Subscribers sign up to a monthly plan (2 minutes in compose time) with a card mix that makes
+// renewals fail for different reasons: most cards always pay; payday cards pay only when their
+// balance covers the plan; cooldown cards decline once and pay a day later; some cards never pay,
+// some are hard declined. CustomerRef starts with the card kind, so billing's retry report can be
+// read per kind.
+type Subscribers struct {
+	rng *rand.Rand
+	n   int
+}
+
+const (
+	subscriberSerials = 9_000_000
+	PlanMinutes       = 2
+	PlanAmountMinor   = 1500
+)
+
+var subscriberCards = []struct {
+	kind, outcome string
+	percent       int
+}{
+	{"good", outcomeApproved, 70},
+	{"payday", outcomePayday, 15},
+	{"cooldown", outcomeCooldown, 5},
+	{"broke", outcomeInsufficientFunds, 5},
+	{"hard", outcomeStolenCard, 5},
+}
+
+func NewSubscribers(seed uint64) *Subscribers {
+	return &Subscribers{rng: rand.New(rand.NewPCG(seed, 4))} //nolint:gosec // seeded on purpose, as in NewLegit
+}
+
+func (*Subscribers) Name() string  { return "subscribers" }
+func (*Subscribers) Label() string { return LabelLegit }
+
+func (s *Subscribers) Next() Payment {
+	s.n++
+	roll := s.rng.IntN(100)
+	kind, outcome := subscriberCards[0].kind, subscriberCards[0].outcome
+	for _, c := range subscriberCards {
+		if roll < c.percent {
+			kind, outcome = c.kind, c.outcome
+			break
+		}
+		roll -= c.percent
+	}
+	return Payment{
+		MerchantID: MerchantSubscriptions, AmountMinor: PlanAmountMinor, Subscribe: true,
+		PAN:         cardnum.SimulatorPAN(outcome, subscriberSerials+s.n),
+		CustomerRef: fmt.Sprintf("%s-%d", kind, s.n),
+	}
+}
+
+// OnMerchant replays a scenario's traffic against another merchant under its own name: the same
+// seed gives the same customers and cards, so two merchants can be compared on equal traffic.
+type OnMerchant struct {
+	Scenario
+	name     string
+	merchant string
+}
+
+func NewOnMerchant(s Scenario, name, merchant string) *OnMerchant {
+	return &OnMerchant{Scenario: s, name: name, merchant: merchant}
+}
+
+func (o *OnMerchant) Name() string { return o.name }
+
+func (o *OnMerchant) Next() Payment {
+	p := o.Scenario.Next()
+	p.MerchantID = o.merchant
+	return p
+}
+
+// FraudRing is a group of fraudsters sharing a few emails: every payment comes from a new device
+// with a new stolen card (simulator outcome 06, charged back as fraud). The first ones go through
+// and are charged back; the lost disputes block their card and device, which the ring never uses
+// again, so the blocklist alone stops nothing more. What stays is the shared email, linking every
+// later card and device to a blocked one.
+type FraudRing struct {
+	rng *rand.Rand
+	n   int
+}
+
+const (
+	ringEmails = 3
+	// Serials of the ring's cards start here: apart from every other scenario.
+	ringSerials = 7_000_000
+)
+
+func NewFraudRing(seed uint64) *FraudRing {
+	return &FraudRing{rng: rand.New(rand.NewPCG(seed, 6))} //nolint:gosec // seeded on purpose, as in NewLegit
+}
+
+func (*FraudRing) Name() string  { return "fraud_ring" }
+func (*FraudRing) Label() string { return LabelFraud }
+
+func (f *FraudRing) Next() Payment {
+	f.n++
+	return Payment{
+		MerchantID:  MerchantShop,
+		AmountMinor: 3000 + f.rng.Int64N(12000),
+		PAN:         cardnum.SimulatorPAN(outcomeStolen, ringSerials+f.n),
+		Customer: Customer{
+			Email:    fmt.Sprintf("ring%d@example.org", f.rng.IntN(ringEmails)),
+			IP:       fmt.Sprintf("100.65.%d.%d", f.n/250%250, f.n%250+1),
+			DeviceID: fmt.Sprintf("dev_ring_%d", f.n),
 		},
 	}
 }

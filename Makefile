@@ -1,6 +1,6 @@
 COMPOSE := docker compose -f deploy/compose/compose.yaml
 
-.PHONY: build lint test test-integration up down clean logs smoke proto demo demo-stop
+.PHONY: build lint test test-integration up down clean logs smoke proto demo demo-stop fraud-report
 
 build:
 	go build ./...
@@ -39,3 +39,7 @@ demo: up
 
 demo-stop:
 	./scripts/demo.sh stop
+
+# Precision, recall and false-positive rate per antifraud rule version, from a running stack.
+fraud-report:
+	go run ./cmd/fraudreport

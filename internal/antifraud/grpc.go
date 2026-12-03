@@ -37,6 +37,7 @@ func (g *GRPCServer) Check(ctx context.Context, in *antifraudv1.CheckRequest) (*
 	r, err := g.svc.Check(ctx, Request{
 		PaymentID: paymentID, MerchantID: in.GetMerchantId(), Amount: money.New(in.GetAmount().GetMinor(), currency),
 		CardToken: in.GetCardToken(), CardFingerprint: in.GetCardFingerprint(), Email: c.GetEmail(), IP: c.GetIp(), DeviceID: c.GetDeviceId(),
+		MerchantInitiated: in.GetInitiator() == antifraudv1.Initiator_INITIATOR_MERCHANT,
 	})
 	if err != nil {
 		if ctx.Err() != nil {
@@ -46,8 +47,11 @@ func (g *GRPCServer) Check(ctx context.Context, in *antifraudv1.CheckRequest) (*
 		return nil, status.Error(codes.Unavailable, "check failed")
 	}
 	decision := antifraudv1.Decision_DECISION_APPROVE
-	if r.Decision == Decline {
+	switch r.Decision {
+	case Decline:
 		decision = antifraudv1.Decision_DECISION_DECLINE
+	case Challenge:
+		decision = antifraudv1.Decision_DECISION_CHALLENGE
 	}
-	return &antifraudv1.CheckResponse{Decision: decision, Rules: r.Rules}, nil
+	return &antifraudv1.CheckResponse{Decision: decision, Rules: r.Rules, Score: int32(r.Score)}, nil //nolint:gosec // 0..100
 }

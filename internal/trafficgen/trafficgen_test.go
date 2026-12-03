@@ -146,11 +146,99 @@ func TestRunnerTokenizesSavedCardsOnce(t *testing.T) {
 	saved := Payment{MerchantID: MerchantShop, AmountMinor: 100, PAN: cardnum.SimulatorPAN("00", 1), SavedCard: true}
 	typed := Payment{MerchantID: MerchantShop, AmountMinor: 100, PAN: cardnum.SimulatorPAN("00", 2)}
 	for _, p := range []Payment{saved, saved, typed, typed} {
-		if got := r.send(t.Context(), p); got != OutcomeCaptured {
+		if got := r.send(t.Context(), p, "legit", LabelLegit); got != OutcomeCaptured {
 			t.Fatalf("outcome %s", got)
 		}
 	}
 	if want := []string{"card_1", "card_1", "card_2", "card_3"}; !reflect.DeepEqual(tokens, want) {
 		t.Fatalf("tokens %v, want %v", tokens, want)
+	}
+}
+
+func TestSubscribersCardMix(t *testing.T) {
+	a, b := NewSubscribers(7), NewSubscribers(7)
+	kinds := map[string]int{}
+	for range 2000 {
+		p := a.Next()
+		if q := b.Next(); q != p {
+			t.Fatal("the same seed must give the same subscribers")
+		}
+		if !p.Subscribe || p.MerchantID != MerchantSubscriptions || p.AmountMinor != PlanAmountMinor {
+			t.Fatalf("not a subscription: %+v", p)
+		}
+		kind, _, _ := strings.Cut(p.CustomerRef, "-")
+		kinds[kind]++
+	}
+	for _, c := range subscriberCards {
+		want := 2000 * c.percent / 100
+		if got := kinds[c.kind]; got < want*7/10 || got > want*13/10 {
+			t.Errorf("%s: %d, want about %d", c.kind, got, want)
+		}
+	}
+}
+
+// The customer on a 3DS challenge: a legit one reads the code and answers it, then the merchant
+// confirms; a fraudster answers a made-up code (or leaves).
+func TestRunnerAnswersChallenges(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		answers []string
+	)
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/cards", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"token":"card_1"}`))
+	})
+	mux.HandleFunc("POST /v1/payments", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"id":"p1","status":"requires_action","next_action":{"challenge_id":"ch1"}}`))
+	})
+	mux.HandleFunc("GET /v1/test/acs/challenges/ch1/otp", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"otp":"123456"}`))
+	})
+	mux.HandleFunc("POST /acs/v1/challenges/ch1/answer", func(w http.ResponseWriter, r *http.Request) {
+		var body struct{ OTP string }
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		answers = append(answers, body.OTP)
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"status":"done"}`))
+	})
+	mux.HandleFunc("POST /v1/payments/p1/confirm", func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		last := answers[len(answers)-1]
+		mu.Unlock()
+		if last == "123456" {
+			_, _ = w.Write([]byte(`{"id":"p1","status":"captured"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":"p1","status":"declined","decline":{"code":"authentication_failed"}}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	r := NewRunner(Config{PaymentsURLs: []string{srv.URL}, VaultURL: srv.URL, BankSimURL: srv.URL, MaxInFlight: 1, Timeout: time.Second, Seed: 1},
+		nil, slog.New(slog.DiscardHandler), prometheus.NewRegistry())
+	p := Payment{MerchantID: MerchantShop3DS, AmountMinor: 100, PAN: cardnum.SimulatorPAN("00", 1)}
+	if got := r.send(t.Context(), p, "legit", LabelLegit); got != OutcomeCaptured {
+		t.Fatalf("legit customer: %s", got)
+	}
+	outcomes := map[string]int{}
+	for range 40 {
+		outcomes[r.send(t.Context(), p, "card_testing", LabelFraud)]++
+	}
+	if outcomes[OutcomeDeclined3DS] == 0 || outcomes[OutcomeAbandoned] == 0 || outcomes[OutcomeCaptured] != 0 {
+		t.Fatalf("fraudster outcomes %v", outcomes)
+	}
+}
+
+func TestFraudRingSharesEmailsNotDevices(t *testing.T) {
+	f := NewFraudRing(3)
+	devices, cards, emails := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	for range 100 {
+		p := f.Next()
+		devices[p.Customer.DeviceID], cards[p.PAN], emails[p.Customer.Email] = true, true, true
+	}
+	if len(devices) != 100 || len(cards) != 100 || len(emails) != ringEmails {
+		t.Fatalf("devices %d, cards %d, emails %d", len(devices), len(cards), len(emails))
 	}
 }

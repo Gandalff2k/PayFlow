@@ -7,6 +7,10 @@ import (
 )
 
 func (r *Runner) Routes(mux *http.ServeMux) {
+	// The answer key: which payments were fraud. Only the rule report reads it, never antifraud.
+	mux.HandleFunc("GET /v1/labels", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"labels": r.Labels()})
+	})
 	mux.HandleFunc("GET /v1/scenarios", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"scenarios": r.Scenarios()})
 	})

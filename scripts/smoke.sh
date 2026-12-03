@@ -225,7 +225,9 @@ echo "ok: first period charged merchant-initiated, subscription active"
 wait_until "second period declined" 90 sub_status_is past_due
 echo "ok: second period declined (soft), subscription past_due"
 recovered() { sub_status_is active && [[ $(sub_field paid_periods) == 2 ]]; }
-wait_until "retry recovered the month" 45 recovered
+# Under the A/B split this subscription may be in the smart group, whose insufficient_funds retry
+# waits for the next payday (up to a minute in compose time).
+wait_until "retry recovered the month" 80 recovered
 echo "ok: retry captured, subscription active with 2 paid periods"
 
 # Each period: 999 - (round_half_even(999 × 290 / 10000) + 30) = 999 - 59 = 940
@@ -291,6 +293,8 @@ echo "ok: the 4th distinct card from one device is declined fraud_suspected befo
 
 curl -fsS -X POST -H 'Content-Type: application/json' -d '{"kind":"email","value":"banned@example.com","reason":"smoke"}' \
   http://localhost:18092/v1/blocklist >/dev/null
+# Rules and the blocklist are data since stage 9: each replica picks a change up within 500 ms.
+sleep 1.5
 banned=$(customer_pay m_fraud smoke-banned "$(tokenize "$(sim_pan 00 15)")" banned@example.com dev_smoke_banned)
 [[ $(field decline.code <<<"$banned") == fraud_suspected && $(field risk.rules.0 <<<"$banned") == blocklist ]] ||
   { echo "blocklisted email: $banned" >&2; exit 1; }
@@ -589,6 +593,232 @@ PY
 wait_until "payout webhooks" 20 payout_webhooks
 echo "ok: merchant-sim received payout.completed and payout.failed with valid signatures"
 
+# Stage 8: 3DS. m_shop_3ds challenges every customer-initiated payment; an SCA card (range 10)
+# makes the issuer ask for it. The customer reads the code bank-sim "sent by SMS".
+tds() { curl -sS -H 'Content-Type: application/json' -H "X-Merchant-Id: $1" "${@:2}"; }
+tds_pay() { # merchant key pan device
+  tds "$1" -H "Idempotency-Key: $2" \
+    -d "{\"amount\":{\"minor\":700,\"currency\":\"USD\"},\"card_token\":\"$(tokenize "$3")\",\"customer\":{\"email\":\"tds@example.com\",\"device_id\":\"$4\",\"ip\":\"203.0.113.80\"}}" \
+    http://localhost:18081/v1/payments
+}
+tds_answer() { # challenge-id right|wrong
+  local otp=000000x
+  [[ $2 == right ]] && otp=$(curl -fsS "http://localhost:18089/v1/test/acs/challenges/$1/otp" | field otp)
+  curl -fsS -H 'Content-Type: application/json' -d "{\"otp\":\"${otp}\"}" "http://localhost:18089/acs/v1/challenges/$1/answer" | field status
+}
+tds_confirm() { tds "$1" -X POST "http://localhost:18081/v1/payments/$2/confirm"; }
+tds_status() { tds "$1" "http://localhost:18081/v1/payments/$2" | field "$3"; }
+
+r=$(tds_pay m_shop_3ds smoke-3ds-pass "$(sim_pan 00 801)" dev_3ds_1)
+[[ $(field status <<<"$r") == requires_action && $(field three_ds.reason <<<"$r") == risk ]] || { echo "3DS merchant: $r" >&2; exit 1; }
+p_pass=$(field id <<<"$r"); ch_pass=$(field next_action.challenge_id <<<"$r")
+[[ $(tds_answer "$ch_pass" right) == authenticated ]] || { echo "right code not accepted" >&2; exit 1; }
+r=$(tds_confirm m_shop_3ds "$p_pass")
+[[ $(field status <<<"$r") == captured ]] || { echo "confirm after a pass: $r" >&2; exit 1; }
+echo "ok: 3DS challenge passed, confirmed and captured"
+
+r=$(tds_pay m_shop_3ds smoke-3ds-fail "$(sim_pan 00 802)" dev_3ds_2)
+p_fail=$(field id <<<"$r")
+tds_answer "$(field next_action.challenge_id <<<"$r")" wrong >/dev/null
+r=$(tds_confirm m_shop_3ds "$p_fail")
+[[ $(field status <<<"$r") == declined && $(field decline.code <<<"$r") == authentication_failed ]] || { echo "confirm after a fail: $r" >&2; exit 1; }
+[[ $(card_charges "$(sim_pan 00 802)" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))') == 0 ]] || { echo "a failed challenge reached a bank" >&2; exit 1; }
+echo "ok: a wrong code declines authentication_failed, and no bank is charged"
+
+# Left on the challenge, and passed but never back: both settled by the deadline sweep (20 s).
+r=$(tds_pay m_shop_3ds smoke-3ds-left "$(sim_pan 00 803)" dev_3ds_3)
+p_left=$(field id <<<"$r")
+r=$(tds_pay m_shop_3ds smoke-3ds-gone "$(sim_pan 00 804)" dev_3ds_4)
+p_gone=$(field id <<<"$r")
+tds_answer "$(field next_action.challenge_id <<<"$r")" right >/dev/null
+
+r=$(tds_pay m_smoke smoke-sca "$(sim_pan 10 805)" dev_3ds_5)
+[[ $(field status <<<"$r") == requires_action && $(field three_ds.reason <<<"$r") == issuer && $(field attempts.0.decline.code <<<"$r") == authentication_required ]] \
+  || { echo "SCA card: $r" >&2; exit 1; }
+p_sca=$(field id <<<"$r")
+tds_answer "$(field next_action.challenge_id <<<"$r")" right >/dev/null
+r=$(tds_confirm m_smoke "$p_sca")
+[[ $(field status <<<"$r") == captured ]] || { echo "SCA card after the step-up: $r" >&2; exit 1; }
+echo "ok: the issuer's authentication_required steps up to a challenge, then the card is captured"
+
+sca_token=$(tokenize "$(sim_pan 10 806)")
+sca_plan=$(sub -H 'Idempotency-Key: smoke-sca-plan' \
+  -d '{"name":"SCA","amount":{"minor":999,"currency":"USD"},"interval":"minute","interval_count":2}' http://localhost:18085/v1/plans | field id)
+sca_sub=$(sub -H 'Idempotency-Key: smoke-sca-sub' \
+  -d "{\"plan_id\":\"${sca_plan}\",\"customer_ref\":\"cus_sca\",\"card_token\":\"${sca_token}\"}" http://localhost:18085/v1/subscriptions | field id)
+sca_suspended() { [[ $(sub "http://localhost:18085/v1/subscriptions/${sca_sub}" | field status) == suspended ]]; }
+wait_until "a renewal on an SCA card suspended" 20 sca_suspended
+[[ $(sub "http://localhost:18085/v1/subscriptions/${sca_sub}" | field renewals.0.decline_code) == authentication_required ]] \
+  || { echo "SCA renewal not declined authentication_required" >&2; exit 1; }
+echo "ok: a renewal on an SCA card is hard-declined authentication_required, never challenged"
+
+swept() { [[ $(tds_status m_shop_3ds "$p_left" status) == declined && $(tds_status m_shop_3ds "$p_gone" status) == captured ]]; }
+wait_until "the deadline sweep" 40 swept
+[[ $(tds_status m_shop_3ds "$p_left" decline.code) == authentication_abandoned ]] || { echo "left challenge not abandoned" >&2; exit 1; }
+echo "ok: the sweep declines a left challenge (authentication_abandoned) and charges a passed one never confirmed"
+
+# Stage 8: smart retries. Payday cards (range 08) are funded every 60 s and drained between; a
+# card whose balance is short now and whose payday is over 45 s away fails its first charge.
+# The fixed group retries after 4, 12 and 20 s, all before the payday; the smart group waits for it.
+payday_card() { # first serial to try; prints serial pan
+  python3 - "$1" <<'PY'
+import json, sys, urllib.request, datetime
+serial = int(sys.argv[1])
+def pan(s):
+    body = "99999908%07d" % s
+    total = 0
+    for i, c in enumerate(reversed(body + "0")):
+        d = int(c) * (2 if i % 2 else 1)
+        total += d - 9 if d > 9 else d
+    return body + str((10 - total % 10) % 10)
+import time
+def balance(s):
+    req = urllib.request.Request("http://localhost:18089/v1/test/cards/balance", data=json.dumps({"pan": pan(s)}).encode(),
+                                 headers={"Content-Type": "application/json"})
+    return json.load(urllib.request.urlopen(req))
+# Short now and paid enough after the payday (a few seconds of spending after it, too), with the
+# payday far enough that all three fixed retries fall before it. Only cards earning a little more
+# than the plan are short this early in a cycle, so scan widely, and wait for the right moment.
+candidates = [s for s in range(serial, serial + 3000) if 1100 <= balance(s)["income_minor"] <= 1400]
+deadline = time.time() + 75
+while time.time() < deadline:
+    for s in candidates:
+        b = balance(s)
+        nxt = datetime.datetime.fromisoformat(b["next_payday"].replace("Z", "+00:00"))
+        left = (nxt - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+        if b["balance_minor"] < 999 and left > 45:
+            print(s, pan(s))
+            sys.exit(0)
+    time.sleep(0.5)
+sys.exit(1)
+PY
+}
+retry_plan=$(sub -H 'Idempotency-Key: smoke-retry-plan' \
+  -d '{"name":"Retry","amount":{"minor":999,"currency":"USD"},"interval":"minute","interval_count":2}' http://localhost:18085/v1/plans | field id)
+declare -A payday_sub=() payday_ref=()
+serial=1
+for i in $(seq 1 30); do
+  read -r found pd_pan < <(payday_card "$serial") || { echo "no payday card short of money with a late payday" >&2; exit 1; }
+  serial=$((found + 1))
+  r=$(sub -H "Idempotency-Key: smoke-payday-$i" \
+    -d "{\"plan_id\":\"${retry_plan}\",\"customer_ref\":\"smoke-payday-$i.\",\"card_token\":\"$(tokenize "$pd_pan")\"}" http://localhost:18085/v1/subscriptions)
+  group=$(field retry_strategy <<<"$r")
+  if [[ -z ${payday_sub[$group]:-} ]]; then
+    payday_sub[$group]=$(field id <<<"$r")
+    payday_ref[$group]="smoke-payday-$i."
+  else
+    sub -X POST "http://localhost:18085/v1/subscriptions/$(field id <<<"$r")/cancel" >/dev/null
+  fi
+  [[ -n ${payday_sub[fixed]:-} && -n ${payday_sub[smart]:-} ]] && break
+done
+[[ -n ${payday_sub[fixed]:-} && -n ${payday_sub[smart]:-} ]] || { echo "the A/B split gave no subscription to one group" >&2; exit 1; }
+pd_field() { sub "http://localhost:18085/v1/subscriptions/${payday_sub[$1]}" | field "$2"; }
+pd_settled() { [[ $(pd_field fixed status) == suspended && $(pd_field smart status) == active ]]; }
+wait_until "fixed retries exhausted before the payday, smart recovered after it" 90 pd_settled
+[[ $(pd_field fixed end_reason) == retries_exhausted ]] || { echo "fixed group ended $(pd_field fixed end_reason)" >&2; exit 1; }
+python3 - "$(sub "http://localhost:18085/v1/subscriptions/${payday_sub[smart]}")" <<'PY' || { echo "smart group did not recover on its first retry" >&2; exit 1; }
+import json, sys
+r = json.loads(sys.argv[1])["renewals"]
+sys.exit(0 if [(x["attempt"], x["status"]) for x in r] == [(1, "declined"), (2, "captured")] else 1)
+PY
+report() { curl -fsS "http://localhost:18085/v1/retry-report?customer_prefix=${payday_ref[$1]}"; }
+python3 - "$(report smart)" "$(report fixed)" <<'PY' || { echo "retry report: $(report smart) $(report fixed)" >&2; exit 1; }
+import json, sys
+smart, fixed = (json.loads(a)["groups"][0] for a in sys.argv[1:])
+sys.exit(0 if (smart["strategy"], smart["recovered_periods"], smart["retries"]) == ("smart", 1, 1)
+         and (fixed["strategy"], fixed["recovered_periods"], fixed["retries"]) == ("fixed", 0, 3) else 1)
+PY
+echo "ok: on a payday card the fixed schedule spends its 3 retries before the payday; the smart one recovers with 1 after it"
+
+# Stage 9: antifraud v2. The stage 4 rules run as data (their smoke checks above passed on them).
+af() { curl -sS -H 'Content-Type: application/json' "$@"; }
+af_version() { curl -fsS "http://localhost:$1/metrics" | awk '$1 == "antifraud_ruleset_version" {printf "%d", $2}'; }
+same_ruleset() { local a b; a=$(af_version 18092); b=$(af_version 18093); [[ -n $a && $a == "$b" && $a -ge ${1:-0} ]]; }
+active_rules=$(af http://localhost:18092/v1/rules | python3 -c 'import json,sys
+print(",".join(sorted(r["rule_id"] for r in json.load(sys.stdin)["rules"] if r["mode"] == "active")))')
+[[ $active_rules == blocklist,device_card_velocity,ip_card_velocity,link_to_blocked ]] || { echo "active rules: ${active_rules}" >&2; exit 1; }
+wait_until "both antifraud replicas on one ruleset" 5 same_ruleset
+echo "ok: the stage 4 rules and link_to_blocked run as data; both replicas on ruleset $(af_version 18092)"
+
+# Two new rules in shadow: any JPY payment declined, and a 3DS challenge band for big USD amounts.
+new_rule() { af -d "$1" http://localhost:18092/v1/rules; }
+r=$(new_rule '{"rule_id":"smoke_jpy","kind":"amount","params":{"currency":"JPY","threshold_minor":1},"action":"decline"}')
+[[ $(field mode <<<"$r") == shadow ]] || { echo "new rule: $r" >&2; exit 1; }
+jpy_v=$(field version <<<"$r")
+r=$(new_rule '{"rule_id":"smoke_big","kind":"amount","params":{"currency":"USD","threshold_minor":90000},"action":"score","weight":50,"applies_to":"cit"}')
+big_v=$(field version <<<"$r")
+bad=$(af -o /dev/null -w '%{http_code}' -d '{"rule_id":"smoke_bad","kind":"velocity","params":{"key":"card","count":"distinct_cards","window":"1m","threshold":1},"action":"decline"}' http://localhost:18092/v1/rules)
+[[ $bad == 422 ]] || { echo "a rule that cannot compile: HTTP ${bad}" >&2; exit 1; }
+early=$(af -o /dev/null -w '%{http_code}' -X POST "http://localhost:18092/v1/rules/smoke_jpy/versions/${jpy_v}/activate")
+[[ $early == 409 ]] || { echo "activation before the shadow volume: HTTP ${early}" >&2; exit 1; }
+af_pay() { # merchant key minor currency device
+  shop "$1" -H "Idempotency-Key: $2" \
+    -d "{\"amount\":{\"minor\":$3,\"currency\":\"$4\"},\"card_token\":\"$(tokenize "$(sim_pan 00 $((900 + RANDOM % 99999)))")\",\"customer\":{\"email\":\"af@example.com\",\"device_id\":\"$5\",\"ip\":\"203.0.113.90\"}}" \
+    http://localhost:18081/v1/payments
+}
+wait_until "both replicas see the shadow versions" 5 same_ruleset "$(( $(af_version 18092) ))"
+r=$(af_pay m_smoke smoke-jpy-shadow 500 JPY dev_af_1)
+[[ $(field status <<<"$r") == captured ]] || { echo "a shadow rule decided: $r" >&2; exit 1; }
+jpy_pid=$(field id <<<"$r")
+shadow_of() { shop m_smoke "http://localhost:18092/v1/decisions?limit=200" | python3 -c 'import json,sys
+d=[x for x in json.load(sys.stdin)["decisions"] if x["payment_id"] == sys.argv[1]]
+print(d[0]["decision"] + "/" + d[0].get("shadow_decision", "") if d else "")' "$1"; }
+[[ $(shadow_of "$jpy_pid") == approve/decline ]] || { echo "decision with shadow: $(shadow_of "$jpy_pid")" >&2; exit 1; }
+echo "ok: a shadow version is recorded (approve, shadow decline) but does not decide, and cannot be activated early"
+
+seen_of() { af http://localhost:18092/v1/rules | python3 -c 'import json,sys
+print(next(r["checks_seen"] for r in json.load(sys.stdin)["rules"] if r["rule_id"] == sys.argv[1] and r["version"] == int(sys.argv[2])))' "$1" "$2"; }
+enough() { (( $(seen_of smoke_jpy "$jpy_v") >= 300 && $(seen_of smoke_big "$big_v") >= 300 )); }
+curl -fsS -X PUT -H 'Content-Type: application/json' -d '{"rate":40}' http://localhost:18094/v1/scenarios/legit >/dev/null
+wait_until "300 checks in shadow" 60 enough
+curl -fsS -X PUT -H 'Content-Type: application/json' -d '{"rate":0}' http://localhost:18094/v1/scenarios/legit >/dev/null
+for rv in "smoke_jpy/${jpy_v}" "smoke_big/${big_v}"; do
+  code=$(af -o /dev/null -w '%{http_code}' -X POST "http://localhost:18092/v1/rules/${rv%/*}/versions/${rv#*/}/activate")
+  [[ $code == 200 ]] || { echo "activate ${rv}: HTTP ${code}" >&2; exit 1; }
+done
+activated_at=$(af_version 18092)
+wait_until "both replicas on the activated ruleset" 2 same_ruleset "$activated_at"
+r=$(af_pay m_smoke smoke-jpy-active 500 JPY dev_af_2)
+[[ $(field status <<<"$r") == declined && $(field risk.rules.0 <<<"$r") == smoke_jpy ]] || { echo "an active rule did not decide: $r" >&2; exit 1; }
+echo "ok: after 300 checks in shadow the versions activate, and both replicas use them within 2 s"
+
+r=$(af_pay m_shop_risk smoke-risk-big 95000 USD dev_af_3)
+[[ $(field status <<<"$r") == requires_action && $(field risk.score <<<"$r") == 50 ]] || { echo "risk merchant, challenge band: $r" >&2; exit 1; }
+r=$(af_pay m_shop_risk smoke-risk-small 700 USD dev_af_4)
+[[ $(field status <<<"$r") == captured ]] || { echo "risk merchant, below the band: $r" >&2; exit 1; }
+r=$(af_pay m_smoke smoke-risk-other 95000 USD dev_af_5)
+[[ $(field status <<<"$r") == captured ]] || { echo "merchant without 3DS, challenge band: $r" >&2; exit 1; }
+echo "ok: the risk policy challenges only the score's challenge band"
+for rv in "smoke_jpy/${jpy_v}" "smoke_big/${big_v}"; do
+  af -X POST "http://localhost:18092/v1/rules/${rv%/*}/versions/${rv#*/}/retire" >/dev/null
+done
+
+# A fraud ring member: new card and device, but the email of a card a lost dispute blocked.
+# Its own IP: stage 4 already used five cards on customer_pay's address.
+ring_pay() { # key card device
+  shop m_fraud -H "Idempotency-Key: $1" \
+    -d "{\"amount\":{\"minor\":500,\"currency\":\"USD\"},\"card_token\":\"$2\",\"customer\":{\"email\":\"ring@example.org\",\"device_id\":\"$3\",\"ip\":\"203.0.113.95\"}}" \
+    http://localhost:18081/v1/payments
+}
+r=$(ring_pay smoke-ring-1 "$(tokenize "$(sim_pan 00 950)")" dev_ring_smoke_1)
+[[ $(field status <<<"$r") == captured ]] || { echo "first ring payment: $r" >&2; exit 1; }
+ring_fp=$(shop m_fraud "http://localhost:18092/v1/decisions?limit=200" | python3 -c 'import json,sys
+print(next(x["card_fingerprint"] for x in json.load(sys.stdin)["decisions"] if x["payment_id"] == sys.argv[1]))' "$(field id <<<"$r")")
+af -d "{\"kind\":\"card\",\"value\":\"${ring_fp}\",\"reason\":\"smoke: as a lost fraud dispute\"}" http://localhost:18092/v1/blocklist >/dev/null
+wait_until "both replicas on the new blocklist" 2 same_ruleset "$(af_version 18092)"
+sleep 1
+r=$(ring_pay smoke-ring-2 "$(tokenize "$(sim_pan 00 951)")" dev_ring_smoke_2)
+[[ $(field status <<<"$r") == declined && $(field risk.rules.0 <<<"$r") == link_to_blocked ]] || { echo "second ring payment: $r" >&2; exit 1; }
+echo "ok: link_to_blocked declines a new card on a new device through the email it shares with a blocked card"
+
+counted=$( { curl -fsS http://localhost:18092/metrics; curl -fsS http://localhost:18093/metrics; } \
+  | awk '$1 == "antifraud_declines_counted_total{result=\"counted\"}" {s += $2} END {printf "%d", s}')
+(( counted > 0 )) || { echo "antifraud counted no bank declines from payments.events" >&2; exit 1; }
+report=$(go run ./cmd/fraudreport 2>&1) || { echo "fraud report: ${report}" >&2; exit 1; }
+grep -q '| device_card_velocity v1 | active |' <<<"$report" || { echo "fraud report has no device rule: ${report}" >&2; exit 1; }
+echo "ok: antifraud counts bank declines per device (${counted}); make fraud-report joins hits with trafficgen's labels"
+echo "$report" | sed 's/^/    /'
+
 wait_until "all four planted faults as discrepancies" 300 disc_kinds
 echo "ok: exactly the four planted faults became discrepancies of the right kinds ($((SECONDS - stl_started))s)"
 disc_events=$("${compose[@]}" exec -T kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 \
@@ -602,7 +832,8 @@ unbalanced=$("${compose[@]}" exec -T postgres psql -U payflow -d ledger -Atc \
 [[ "$unbalanced" == 0 ]] || { echo "the ledger does not sum to zero in ${unbalanced} currencies" >&2; exit 1; }
 echo "ok: the ledger sums to zero per currency"
 
-rss() { curl -fsS http://localhost:18098/metrics | awk '/^process_resident_memory_bytes/ {printf "%d", $2 / 1048576}'; }
+rss() { curl -fsS http://localhost:18098/metrics | python3 -c 'import sys
+print(next(int(float(l.split()[1]) / 1048576) for l in sys.stdin if l.startswith("process_resident_memory_bytes ")))'; }
 rss_before=$(rss)
 last=$(curl -fsS http://localhost:18089/v1/test/settlement/period | field period)
 load_period=$((last - 1000))

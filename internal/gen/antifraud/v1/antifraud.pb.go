@@ -76,9 +76,9 @@ const (
 	Decision_DECISION_UNSPECIFIED Decision = 0
 	Decision_DECISION_APPROVE     Decision = 1
 	Decision_DECISION_DECLINE     Decision = 2
-	// Reserved for manual review (stage 6); never returned in v1.
+	// Reserved for manual review; never returned.
 	Decision_DECISION_REVIEW Decision = 3
-	// Reserved for 3DS (stage 8); never returned in v1.
+	// Ask the customer to pass 3DS (stage 8); only for customer-initiated payments.
 	Decision_DECISION_CHALLENGE Decision = 4
 )
 
@@ -337,8 +337,10 @@ func (x *Customer) GetDeviceId() string {
 type CheckResponse struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
 	Decision Decision               `protobuf:"varint,1,opt,name=decision,proto3,enum=antifraud.v1.Decision" json:"decision,omitempty"`
-	// Names of the rules that fired; empty on approve.
-	Rules         []string `protobuf:"bytes,2,rep,name=rules,proto3" json:"rules,omitempty"`
+	// Ids of the active rules that fired.
+	Rules []string `protobuf:"bytes,2,rep,name=rules,proto3" json:"rules,omitempty"`
+	// Sum of the weights of the score rules that fired, 0..100 (stage 9).
+	Score         int32 `protobuf:"varint,3,opt,name=score,proto3" json:"score,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -387,6 +389,13 @@ func (x *CheckResponse) GetRules() []string {
 	return nil
 }
 
+func (x *CheckResponse) GetScore() int32 {
+	if x != nil {
+		return x.Score
+	}
+	return 0
+}
+
 var File_antifraud_v1_antifraud_proto protoreflect.FileDescriptor
 
 const file_antifraud_v1_antifraud_proto_rawDesc = "" +
@@ -409,10 +418,11 @@ const file_antifraud_v1_antifraud_proto_rawDesc = "" +
 	"\bCustomer\x12\x14\n" +
 	"\x05email\x18\x01 \x01(\tR\x05email\x12\x0e\n" +
 	"\x02ip\x18\x02 \x01(\tR\x02ip\x12\x1b\n" +
-	"\tdevice_id\x18\x03 \x01(\tR\bdeviceId\"Y\n" +
+	"\tdevice_id\x18\x03 \x01(\tR\bdeviceId\"o\n" +
 	"\rCheckResponse\x122\n" +
 	"\bdecision\x18\x01 \x01(\x0e2\x16.antifraud.v1.DecisionR\bdecision\x12\x14\n" +
-	"\x05rules\x18\x02 \x03(\tR\x05rules*V\n" +
+	"\x05rules\x18\x02 \x03(\tR\x05rules\x12\x14\n" +
+	"\x05score\x18\x03 \x01(\x05R\x05score*V\n" +
 	"\tInitiator\x12\x19\n" +
 	"\x15INITIATOR_UNSPECIFIED\x10\x00\x12\x16\n" +
 	"\x12INITIATOR_CUSTOMER\x10\x01\x12\x16\n" +
