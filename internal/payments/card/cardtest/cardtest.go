@@ -21,6 +21,8 @@ var named = map[string]string{
 	"tok_do_not_honor":       "4000000000000002",
 	"tok_stolen":             "4000000000009979",
 	"tok_slow":               cardnum.SimulatorPAN("04", 0),
+	// The issuer approves it only with a passed 3DS challenge.
+	"tok_sca": cardnum.SimulatorPAN("10", 0),
 }
 
 // PANFor maps a token to the card bank-sim will see. Tokens without a fixed card get their own

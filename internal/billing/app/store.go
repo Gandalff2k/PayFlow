@@ -87,7 +87,7 @@ type subscriptionRow struct {
 const subscriptionSelect = `
 	SELECT s.id, s.merchant_id, s.plan_id, s.customer_ref, s.card_token, p.amount_minor, p.currency,
 	       p.interval, p.interval_count, s.status, s.anchor_at, s.paid_periods, coalesce(s.end_reason, ''),
-	       s.version, s.created_at, s.updated_at,
+	       s.retry_strategy, s.version, s.created_at, s.updated_at,
 	       (SELECT t.due_at FROM scheduled_tasks t WHERE t.kind = 'renewal' AND t.key = s.id::text AND t.due_at < 'infinity')
 	FROM subscriptions s JOIN plans p ON p.id = s.plan_id`
 
@@ -99,7 +99,7 @@ func scanSubscription(row pgx.Row) (subscriptionRow, error) {
 	)
 	err := row.Scan(&s.ID, &s.MerchantID, &s.PlanID, &s.CustomerRef, &s.CardToken, &minor, &currency,
 		&s.Interval, &s.IntervalCount, &s.Status, &s.AnchorAt, &s.PaidPeriods, &s.EndReason,
-		&s.Version, &s.CreatedAt, &s.UpdatedAt, &s.NextRenewalAt)
+		&s.RetryStrategy, &s.Version, &s.CreatedAt, &s.UpdatedAt, &s.NextRenewalAt)
 	if err != nil {
 		return subscriptionRow{}, err
 	}
@@ -153,9 +153,9 @@ func listSubscriptions(ctx context.Context, q db.Querier, merchantID string) ([]
 
 func insertSubscription(ctx context.Context, tx pgx.Tx, s domain.Subscription) error {
 	_, err := tx.Exec(ctx, `
-		INSERT INTO subscriptions (id, merchant_id, plan_id, customer_ref, card_token, status, anchor_at, paid_periods, version)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 1)`,
-		s.ID, s.MerchantID, s.PlanID, s.CustomerRef, s.CardToken, s.Status, s.AnchorAt)
+		INSERT INTO subscriptions (id, merchant_id, plan_id, customer_ref, card_token, status, anchor_at, paid_periods, version, retry_strategy)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 1, $8)`,
+		s.ID, s.MerchantID, s.PlanID, s.CustomerRef, s.CardToken, s.Status, s.AnchorAt, s.RetryStrategy)
 	if err != nil {
 		return fmt.Errorf("insert subscription: %w", err)
 	}

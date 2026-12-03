@@ -4,6 +4,7 @@ import (
 	"errors"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"pgregory.net/rapid"
@@ -322,6 +323,8 @@ func TestEncodeDecodeRoundTrip(t *testing.T) {
 			Card: CardSummary{Last4: "4242", Brand: "visa"}, Customer: Customer{Email: "a@b.c", IP: "1.2.3.4", DeviceID: "d"}},
 		ReversalStarted{AttemptID: uuid.New()},
 		AttemptReversed{AttemptID: uuid.New()},
+		AuthenticationRequired{Challenge: Challenge{ID: "ch_1", URL: "http://acs/ch_1", ExpiresAt: time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)}, Reason: AuthReasonIssuer},
+		AuthenticationCompleted{ChallengeID: "ch_1", Result: AuthAuthenticated},
 	}
 	for _, e := range events {
 		typ, payload, err := Encode(e)
@@ -371,13 +374,18 @@ func TestInvariantsProperty(t *testing.T) {
 		}
 		risk := rapid.SampledFrom([]Risk{
 			{Decision: RiskApprove},
+			{Decision: RiskChallenge},
 			{Decision: RiskApprove, Unavailable: true},
 			{Decision: RiskDecline, Rules: []string{"device_card_velocity"}},
 			{Decision: RiskDecline, Unavailable: true},
 		}).Draw(t, "risk")
 		cardDecline := rapid.SampledFrom([]string{"", "", CodeCardNotFound, CodeVaultUnavailable}).Draw(t, "card_decline")
-		apply(Create{PaymentID: uuid.New(), AttemptID: uuid.New(), MerchantID: "m",
-			Amount: money.New(total, money.USD), CardToken: "tok", Bank: "bank_a", Risk: risk, CardDecline: cardDecline})
+		var challenge *Challenge
+		if rapid.Bool().Draw(t, "acs answers") {
+			challenge = &Challenge{ID: uuid.NewString()}
+		}
+		apply(Create{PaymentID: uuid.New(), AttemptID: uuid.New(), MerchantID: "m", Initiator: InitiatorCustomer,
+			Amount: money.New(total, money.USD), CardToken: "tok", Bank: "bank_a", Risk: risk, CardDecline: cardDecline, Challenge: challenge})
 		if (risk.Decision == RiskDecline || cardDecline != "") && (p.Status != StatusDeclined || len(p.Attempts) != 0) {
 			t.Fatalf("a decline at create must end the payment before any attempt: %+v", p)
 		}
@@ -389,7 +397,18 @@ func TestInvariantsProperty(t *testing.T) {
 			if len(p.Attempts) > 0 && rapid.IntRange(0, 4).Draw(t, "stale") == 0 {
 				id = rapid.SampledFrom(p.Attempts).Draw(t, "older").ID
 			}
-			switch rapid.IntRange(0, 10).Draw(t, "cmd") {
+			switch rapid.IntRange(0, 12).Draw(t, "cmd") {
+			case 11:
+				if rapid.Bool().Draw(t, "acs answers step-up") {
+					apply(RecordDecline{AttemptID: id, Code: CodeAuthenticationRequired, StepUp: &Challenge{ID: uuid.NewString()}})
+				} else {
+					apply(RecordDecline{AttemptID: id, Code: CodeAuthenticationRequired, StepUpUnavailable: true})
+				}
+			case 12:
+				if p.Authentication != nil {
+					result := rapid.SampledFrom([]string{AuthAuthenticated, AuthFailed, AuthAbandoned}).Draw(t, "auth result")
+					apply(CompleteAuthentication{ChallengeID: p.Authentication.ID, Result: result, Next: *next(rapid.SampledFrom(banks).Draw(t, "auth bank"))})
+				}
 			case 0:
 				apply(RecordApproval{AttemptID: id, BankRef: "r", Pricing: pricing})
 			case 1:
@@ -440,7 +459,8 @@ func TestInvariantsProperty(t *testing.T) {
 func checkAttempts(t *rapid.T, p Payment) {
 	approved, seen := 0, map[string]bool{}
 	for i, a := range p.Attempts {
-		if seen[a.Bank] {
+		// After a passed 3DS the payment charges again, possibly on a bank it tried before.
+		if seen[a.Bank] && p.Authenticated() == "" {
 			t.Fatalf("bank %s tried twice", a.Bank)
 		}
 		seen[a.Bank] = true
@@ -460,6 +480,12 @@ func checkAttempts(t *rapid.T, p Payment) {
 	}
 	if p.Status == StatusDeclined && p.Decline == nil {
 		t.Fatal("declined without a decline")
+	}
+	if (p.Status == StatusRequiresAction) != (p.Authentication != nil && p.Authentication.Result == "" && p.Decline == nil) {
+		t.Fatalf("status %s with authentication %+v", p.Status, p.Authentication)
+	}
+	if p.Status == StatusRequiresAction && p.Initiator != InitiatorCustomer {
+		t.Fatal("a merchant-initiated payment waits for a cardholder")
 	}
 }
 
@@ -590,5 +616,104 @@ func TestDisputeBlocksRefundsAndALossReducesWhatIsLeft(t *testing.T) {
 	}
 	if _, err := Decide(p, RecordDispute{DisputeID: uuid.New(), Amount: money.New(100, money.EUR), Outcome: DisputeOpen}); err == nil {
 		t.Fatal("dispute in another currency accepted")
+	}
+}
+
+func challenged(t *testing.T) Payment {
+	t.Helper()
+	p := mustDecide(t, Payment{}, Create{
+		PaymentID: uuid.New(), AttemptID: uuid.New(), MerchantID: "m_1", Initiator: InitiatorCustomer,
+		Amount: money.New(1000, money.USD), CardToken: "tok_ok", Bank: "bank_a", Risk: Risk{Decision: RiskChallenge},
+		Challenge: &Challenge{ID: "ch_risk", URL: "http://acs/ch_risk"},
+	})
+	if p.Status != StatusRequiresAction || len(p.Attempts) != 0 || p.Authentication.Reason != AuthReasonRisk {
+		t.Fatalf("after a challenge decision: %+v", p)
+	}
+	return p
+}
+
+func TestChallengePassedCharges(t *testing.T) {
+	p := challenged(t)
+	if _, err := Decide(p, CompleteAuthentication{ChallengeID: "other", Result: AuthAuthenticated, Next: *next("bank_a")}); !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("another challenge: %v", err)
+	}
+	p = mustDecide(t, p, CompleteAuthentication{ChallengeID: "ch_risk", Result: AuthAuthenticated, Next: *next("bank_a")})
+	if p.Status != StatusProcessing || p.Attempt().Status != AttemptStatusStarted || p.Authenticated() != "ch_risk" {
+		t.Fatalf("after a pass: %+v", p)
+	}
+	if _, err := Decide(p, CompleteAuthentication{ChallengeID: "ch_risk", Result: AuthAuthenticated, Next: *next("bank_b")}); !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("a second completion: %v", err)
+	}
+	p = mustDecide(t, p, RecordApproval{AttemptID: p.Attempt().ID, BankRef: "ref", Pricing: pricing})
+	if p.Status != StatusCaptured {
+		t.Fatalf("after approval: %s", p.Status)
+	}
+}
+
+func TestChallengeFailedOrAbandoned(t *testing.T) {
+	for _, tt := range []struct {
+		result string
+		code   string
+		cat    DeclineCategory
+	}{
+		{AuthFailed, CodeAuthenticationFailed, DeclineHard},
+		{AuthAbandoned, CodeAuthenticationAbandoned, DeclineSoft},
+	} {
+		p := mustDecide(t, challenged(t), CompleteAuthentication{ChallengeID: "ch_risk", Result: tt.result})
+		if p.Status != StatusDeclined || p.Decline.Code != tt.code || p.Decline.Category != tt.cat || len(p.Attempts) != 0 {
+			t.Fatalf("%s: %+v", tt.result, p)
+		}
+	}
+}
+
+func TestChallengeWithoutACSDeclines(t *testing.T) {
+	p := mustDecide(t, Payment{}, Create{
+		PaymentID: uuid.New(), AttemptID: uuid.New(), MerchantID: "m_1", Initiator: InitiatorCustomer,
+		Amount: money.New(1000, money.USD), CardToken: "tok_ok", Bank: "bank_a", Risk: Risk{Decision: RiskChallenge},
+	})
+	if p.Status != StatusDeclined || p.Decline.Code != CodeAuthenticationUnavailable || p.Decline.Category != DeclineSoft {
+		t.Fatalf("%+v", p)
+	}
+	if _, err := Decide(Payment{}, Create{PaymentID: uuid.New(), MerchantID: "m", Initiator: InitiatorMerchant,
+		Amount: money.New(1, money.USD), Risk: Risk{Decision: RiskChallenge}, Challenge: &Challenge{ID: "x"}}); !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("challenge on a renewal: %v", err)
+	}
+}
+
+func TestIssuerStepUp(t *testing.T) {
+	p := newPayment(t, 1000)
+	p.Initiator = InitiatorCustomer
+	first := p.Attempt().ID
+	p = mustDecide(t, p, RecordDecline{AttemptID: first, Code: CodeAuthenticationRequired, Next: next("bank_b"), StepUp: &Challenge{ID: "ch_issuer"}})
+	if p.Status != StatusRequiresAction || p.Authentication.Reason != AuthReasonIssuer || len(p.Attempts) != 1 {
+		t.Fatalf("step-up must wait for the customer, not fail over: %+v", p)
+	}
+	p = mustDecide(t, p, CompleteAuthentication{ChallengeID: "ch_issuer", Result: AuthAuthenticated, Next: *next("bank_a")})
+	p = mustDecide(t, p, RecordDecline{AttemptID: p.Attempt().ID, Code: CodeAuthenticationRequired, StepUp: &Challenge{ID: "ch_again"}})
+	if p.Status != StatusDeclined || p.Decline.Code != CodeAuthenticationRequired || p.Decline.Category != DeclineHard {
+		t.Fatalf("a second demand after a pass is final: %+v", p)
+	}
+
+	mit := newPayment(t, 1000)
+	mit.Initiator = InitiatorMerchant
+	mit = mustDecide(t, mit, RecordDecline{AttemptID: mit.Attempt().ID, Code: CodeAuthenticationRequired, StepUp: &Challenge{ID: "ch_mit"}})
+	if mit.Status != StatusDeclined || mit.Decline.Category != DeclineHard {
+		t.Fatalf("a renewal cannot step up: %+v", mit)
+	}
+}
+
+func TestIssuerStepUpWithoutACS(t *testing.T) {
+	p := newPayment(t, 1000)
+	p.Initiator = InitiatorCustomer
+	p = mustDecide(t, p, RecordDecline{AttemptID: p.Attempt().ID, Code: CodeAuthenticationRequired, Next: next("bank_b"), StepUpUnavailable: true})
+	if p.Status != StatusDeclined || p.Decline.Code != CodeAuthenticationUnavailable || p.Decline.Category != DeclineSoft || len(p.Attempts) != 1 {
+		t.Fatalf("a step-up the ACS cannot start declines authentication_unavailable without failover: %+v", p)
+	}
+
+	mit := newPayment(t, 1000)
+	mit.Initiator = InitiatorMerchant
+	mit = mustDecide(t, mit, RecordDecline{AttemptID: mit.Attempt().ID, Code: CodeAuthenticationRequired, StepUpUnavailable: true})
+	if mit.Decline.Code != CodeAuthenticationRequired || mit.Decline.Category != DeclineHard {
+		t.Fatalf("a renewal stays a hard authentication_required: %+v", mit)
 	}
 }

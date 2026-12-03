@@ -73,6 +73,7 @@ type Subscription struct {
 	AnchorAt      time.Time
 	PaidPeriods   int
 	EndReason     string
+	RetryStrategy Strategy
 	Version       int
 }
 
@@ -166,7 +167,7 @@ type Transition struct {
 // ApplyOutcome decides what a payment outcome does to a subscription. Hard declines are never
 // retried; soft ones are retried while the policy has delays left. An outcome for an ended
 // subscription only settles its renewal.
-func ApplyOutcome(sub Subscription, r Renewal, o Outcome, now time.Time, retries RetryPolicy) (Transition, error) {
+func ApplyOutcome(sub Subscription, r Renewal, o Outcome, now time.Time, retries Retries) (Transition, error) {
 	if r.Status != RenewalPending {
 		return Transition{}, fmt.Errorf("%w: renewal %s is %s", ErrStaleOutcome, r.RenewalID, r.Status)
 	}
@@ -198,12 +199,11 @@ func ApplyOutcome(sub Subscription, r Renewal, o Outcome, now time.Time, retries
 			}}
 		}
 	case o.Decline.Category == "soft":
-		delay, ok := retries.DelayAfter(r.Attempt)
+		at, ok := retries.RetryAt(sub, r, o.Decline.Code, now)
 		if !ok {
 			return suspend(t, r, ReasonRetriesExhausted), nil
 		}
 		next.Status = StatusPastDue
-		at := now.Add(delay)
 		t.Due = &Due{Period: r.Period, Attempt: r.Attempt + 1, At: at}
 		t.Event = &Event{Type: contracts.TypeSubscriptionPastDue, Data: contracts.SubscriptionPastDue{
 			SubscriptionID: next.ID, MerchantID: next.MerchantID, Status: string(next.Status),

@@ -56,7 +56,7 @@ func TestPeriodsProperty(t *testing.T) {
 
 var (
 	now     = date(2026, time.March, 1)
-	retries = RetryPolicy{time.Hour, 2 * time.Hour}
+	retries = Retries{Fixed: RetryPolicy{time.Hour, 2 * time.Hour}}
 	soft    = contracts.Decline{Category: "soft", Code: "insufficient_funds", Bank: "bank_a"}
 	hard    = contracts.Decline{Category: "hard", Code: "stolen_card", Bank: "bank_a"}
 )

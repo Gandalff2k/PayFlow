@@ -35,16 +35,22 @@ func main() {
 			period, err4 := config.Duration("SETTLEMENT_PERIOD", 24*time.Hour)
 			fileDelay, err5 := config.Duration("FILE_DELAY", time.Hour)
 			fees, err6 := banksim.ParseAcquirerFees(config.String("BANK_ACQUIRER_FEES", "bank_a=150;bank_b=120;bank_c=180"))
-			if err := errors.Join(err1, err2, err3, err4, err5, err6); err != nil {
+			paydayCycle, err7 := config.Duration("BANK_PAYDAY_CYCLE", 360*time.Hour)
+			paydayJitter, err8 := config.Duration("BANK_PAYDAY_JITTER", 24*time.Hour)
+			cooldown, err9 := config.Duration("BANK_COOLDOWN", 24*time.Hour)
+			challengeTTL, err10 := config.Duration("ACS_CHALLENGE_TTL", 10*time.Minute)
+			if err := errors.Join(err1, err2, err3, err4, err5, err6, err7, err8, err9, err10); err != nil {
 				return app.Components{}, err
 			}
-			if period <= 0 {
-				return app.Components{}, errors.New("SETTLEMENT_PERIOD must be positive")
+			if period <= 0 || paydayCycle <= 0 {
+				return app.Components{}, errors.New("SETTLEMENT_PERIOD and BANK_PAYDAY_CYCLE must be positive")
 			}
 			sim := banksim.New(banksim.Config{
 				Banks: banks, Latency: latency, SlowDelay: slow, Profiles: profiles,
 				ChargebackDelay: chargebackDelay, RespondWithin: respondWithin, DecisionDelay: decisionDelay,
 				SettlementPeriod: period, FileDelay: fileDelay, AcquirerFees: fees,
+				PaydayCycle: paydayCycle, PaydayJitter: paydayJitter, Cooldown: cooldown,
+				ChallengeTTL: challengeTTL, ACSPublicURL: config.String("ACS_PUBLIC_URL", ""),
 			}, env.Registry)
 			return app.Components{Routes: sim.Routes}, nil
 		},

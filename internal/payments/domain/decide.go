@@ -31,6 +31,9 @@ type Create struct {
 	// Risk is then unused, because antifraud was never asked.
 	CardDecline string
 	Risk        Risk
+	// Challenge is the 3DS challenge created when Risk asks for one; nil if the ACS could not
+	// create it.
+	Challenge *Challenge
 	// Renewals only.
 	SubscriptionID *uuid.UUID
 	RenewalID      *uuid.UUID
@@ -55,6 +58,20 @@ type RecordDecline struct {
 	AttemptID uuid.UUID
 	Code      string
 	Next      *NextAttempt
+	// StepUp is the challenge for an issuer's authentication_required on a customer-initiated
+	// payment that has not been challenged yet.
+	StepUp *Challenge
+	// StepUpUnavailable: a step-up was due but the ACS could not create the challenge. The payment
+	// is declined authentication_unavailable (soft), as when antifraud's challenge cannot start.
+	StepUpUnavailable bool
+}
+
+// CompleteAuthentication records how the payment's challenge ended. After a pass the payment
+// charges again, as Next; after a fail or with no answer it is declined.
+type CompleteAuthentication struct {
+	ChallengeID string
+	Result      string
+	Next        NextAttempt
 }
 
 type NextAttempt struct {
@@ -100,15 +117,16 @@ type RecordDispute struct {
 	Outcome   DisputeStatus
 }
 
-func (Create) commandName() string             { return "Create" }
-func (RecordDispute) commandName() string      { return "RecordDispute" }
-func (RecordApproval) commandName() string     { return "RecordApproval" }
-func (RecordDecline) commandName() string      { return "RecordDecline" }
-func (RecordTimeout) commandName() string      { return "RecordTimeout" }
-func (RecordInquiry) commandName() string      { return "RecordInquiry" }
-func (RecordReversal) commandName() string     { return "RecordReversal" }
-func (StartRefund) commandName() string        { return "StartRefund" }
-func (RecordRefundResult) commandName() string { return "RecordRefundResult" }
+func (Create) commandName() string                 { return "Create" }
+func (RecordDispute) commandName() string          { return "RecordDispute" }
+func (CompleteAuthentication) commandName() string { return "CompleteAuthentication" }
+func (RecordApproval) commandName() string         { return "RecordApproval" }
+func (RecordDecline) commandName() string          { return "RecordDecline" }
+func (RecordTimeout) commandName() string          { return "RecordTimeout" }
+func (RecordInquiry) commandName() string          { return "RecordInquiry" }
+func (RecordReversal) commandName() string         { return "RecordReversal" }
+func (StartRefund) commandName() string            { return "StartRefund" }
+func (RecordRefundResult) commandName() string     { return "RecordRefundResult" }
 
 func Decide(p Payment, cmd Command) ([]Event, error) {
 	if _, isCreate := cmd.(Create); !isCreate && !p.Exists() {
@@ -151,6 +169,8 @@ func Decide(p Payment, cmd Command) ([]Event, error) {
 		return decideRefundResult(p, c)
 	case RecordDispute:
 		return decideDispute(p, c)
+	case CompleteAuthentication:
+		return decideAuthentication(p, c)
 	default:
 		return nil, fmt.Errorf("%w: unknown command %T", ErrInvalidTransition, cmd)
 	}
@@ -182,6 +202,14 @@ func decideCreate(p Payment, c Create) ([]Event, error) {
 	switch c.Risk.Decision {
 	case RiskApprove:
 		return []Event{created, assessed, AttemptStarted{AttemptID: c.AttemptID, Bank: c.Bank}}, nil
+	case RiskChallenge:
+		if c.Initiator != InitiatorCustomer {
+			return nil, fmt.Errorf("%w: challenge for a %s-initiated payment", ErrInvalidTransition, c.Initiator)
+		}
+		if c.Challenge == nil {
+			return []Event{created, assessed, PaymentDeclined{Decline: Decline{Category: DeclineSoft, Code: CodeAuthenticationUnavailable}}}, nil
+		}
+		return []Event{created, assessed, AuthenticationRequired{Challenge: *c.Challenge, Reason: AuthReasonRisk}}, nil
 	case RiskDecline:
 		// Never reaches a bank, so there is no bank to name and nothing to fail over.
 		decline := Decline{Category: DeclineHard, Code: CodeFraudSuspected}
@@ -215,6 +243,17 @@ func decideDecline(p Payment, c RecordDecline) ([]Event, error) {
 	}
 	decline := Decline{Category: CategorizeDecline(c.Code), Code: c.Code, Bank: a.Bank}
 	declined := AttemptDeclined{AttemptID: a.ID, Decline: decline}
+	// The issuer wants the cardholder, so another bank would answer the same: step up instead of
+	// failing over, once, and only with a cardholder present.
+	if c.Code == CodeAuthenticationRequired && p.Initiator == InitiatorCustomer && p.Authentication == nil {
+		switch {
+		case c.StepUp != nil:
+			return []Event{declined, AuthenticationRequired{Challenge: *c.StepUp, Reason: AuthReasonIssuer}}, nil
+		case c.StepUpUnavailable:
+			unavailable := Decline{Category: DeclineSoft, Code: CodeAuthenticationUnavailable, Bank: a.Bank}
+			return []Event{declined, PaymentDeclined{Decline: unavailable}}, nil
+		}
+	}
 	// After a timeout or an inquiry (a crashed attempt is inquired while still started) the time
 	// budget is spent, so the decline is final.
 	if c.Next != nil && FailsOver(c.Code) && a.Status == AttemptStatusStarted && a.Inquiries == 0 {
@@ -224,6 +263,23 @@ func decideDecline(p Payment, c RecordDecline) ([]Event, error) {
 		return []Event{declined, AttemptStarted{AttemptID: c.Next.AttemptID, Bank: c.Next.Bank}}, nil
 	}
 	return []Event{declined, PaymentDeclined{Decline: decline}}, nil
+}
+
+func decideAuthentication(p Payment, c CompleteAuthentication) ([]Event, error) {
+	if p.Status != StatusRequiresAction || p.Authentication == nil || p.Authentication.ID != c.ChallengeID {
+		return nil, fmt.Errorf("%w: authentication of challenge %s on a %s payment", ErrInvalidTransition, c.ChallengeID, p.Status)
+	}
+	completed := AuthenticationCompleted{ChallengeID: c.ChallengeID, Result: c.Result}
+	switch c.Result {
+	case AuthAuthenticated:
+		return []Event{completed, AttemptStarted{AttemptID: c.Next.AttemptID, Bank: c.Next.Bank}}, nil
+	case AuthFailed:
+		return []Event{completed, PaymentDeclined{Decline: Decline{Category: DeclineHard, Code: CodeAuthenticationFailed}}}, nil
+	case AuthAbandoned:
+		return []Event{completed, PaymentDeclined{Decline: Decline{Category: DeclineSoft, Code: CodeAuthenticationAbandoned}}}, nil
+	default:
+		return nil, fmt.Errorf("%w: authentication result %q", ErrInvalidTransition, c.Result)
+	}
 }
 
 func decideStartRefund(p Payment, c StartRefund) ([]Event, error) {
@@ -262,7 +318,7 @@ func decideStartRefund(p Payment, c StartRefund) ([]Event, error) {
 }
 
 func decideDispute(p Payment, c RecordDispute) ([]Event, error) {
-	if p.Status == StatusProcessing || p.Status == StatusDeclined {
+	if p.Status == StatusProcessing || p.Status == StatusRequiresAction || p.Status == StatusDeclined {
 		return nil, fmt.Errorf("%w: dispute on a %s payment", ErrInvalidTransition, p.Status)
 	}
 	if c.Outcome != DisputeOpen && c.Outcome != DisputeWon && c.Outcome != DisputeLost {
@@ -310,7 +366,7 @@ func requireAttempt(p Payment, cmd Command, id uuid.UUID, allowed ...AttemptStat
 func CategorizeDecline(code string) DeclineCategory {
 	switch code {
 	case "insufficient_funds", "do_not_honor", "processing_error", CodeBankUnreachable, CodeBankTimeout, CodeRiskUnavailable,
-		CodeVaultUnavailable:
+		CodeVaultUnavailable, CodeAuthenticationAbandoned, CodeAuthenticationUnavailable:
 		return DeclineSoft
 	default:
 		return DeclineHard
@@ -410,6 +466,14 @@ func Apply(p Payment, e Event) Payment {
 		})
 	case DisputeOpened:
 		p.Disputes = append(slices.Clone(p.Disputes), Dispute{ID: ev.DisputeID, Amount: ev.Amount, Status: DisputeOpen})
+	case AuthenticationRequired:
+		p.Status = StatusRequiresAction
+		p.Authentication = &Authentication{Challenge: ev.Challenge, Reason: ev.Reason}
+	case AuthenticationCompleted:
+		auth := *p.Authentication
+		auth.Result = ev.Result
+		p.Authentication = &auth
+		p.Status = StatusProcessing
 	case DisputeClosed:
 		p.Disputes = slices.Clone(p.Disputes)
 		for i := range p.Disputes {

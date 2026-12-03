@@ -38,6 +38,14 @@ type Config struct {
 	SettlementPeriod time.Duration
 	FileDelay        time.Duration
 	AcquirerFees     map[string]int64
+	// Issuer state: range 08 cards are funded every PaydayCycle (from the Unix epoch, up to
+	// PaydayJitter late per card); a range 09 card declines for Cooldown after its first charge.
+	PaydayCycle  time.Duration
+	PaydayJitter time.Duration
+	Cooldown     time.Duration
+	// 3DS: how long a challenge waits for its answer, and the ACS address customers are sent to.
+	ChallengeTTL time.Duration
+	ACSPublicURL string
 }
 
 type Profile struct {
@@ -68,7 +76,8 @@ type ChargeRequest struct {
 	Card      Card         `json:"card"`
 	Amount    money.Amount `json:"amount"`
 	// Reference is the merchant's own id for the payment; chargeback notices echo it.
-	Reference string `json:"reference,omitempty"`
+	Reference string   `json:"reference,omitempty"`
+	ThreeDS   *ThreeDS `json:"three_ds,omitempty"`
 }
 
 type Card struct {
@@ -119,6 +128,8 @@ type capture struct {
 	// disputed is what chargebacks took back and still hold: open cases and lost ones. A won or
 	// withdrawn case gives its amount back.
 	disputed int64
+	// authenticated: charged with a passed 3DS challenge, so the issuer carries fraud losses.
+	authenticated bool
 }
 
 // refundable is what the merchant may still give back: a refund of money a chargeback already
@@ -152,6 +163,12 @@ type Server struct {
 	synthetic map[fileKey]syntheticFile
 	payouts   map[string]PayoutResponse
 	failing   map[string]bool
+
+	spent      map[string]paydaySpend
+	cooldown   map[string]time.Time
+	challenges map[string]*challenge
+
+	challengeCount *prometheus.CounterVec
 }
 
 func New(cfg Config, reg prometheus.Registerer) *Server {
@@ -171,9 +188,23 @@ func New(cfg Config, reg prometheus.Registerer) *Server {
 		synthetic: map[fileKey]syntheticFile{},
 		payouts:   map[string]PayoutResponse{},
 		failing:   map[string]bool{},
+
+		spent:      map[string]paydaySpend{},
+		cooldown:   map[string]time.Time{},
+		challenges: map[string]*challenge{},
+		challengeCount: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "banksim_acs_challenges_total",
+			Help: "3DS challenges by result: created, authenticated, failed.",
+		}, []string{"result"}),
 	}
 	if s.cfg.SettlementPeriod <= 0 {
 		s.cfg.SettlementPeriod = 24 * time.Hour
+	}
+	if s.cfg.PaydayCycle <= 0 {
+		s.cfg.PaydayCycle = 15 * 24 * time.Hour
+	}
+	if s.cfg.ChallengeTTL <= 0 {
+		s.cfg.ChallengeTTL = 10 * time.Minute
 	}
 	for _, name := range cfg.Banks {
 		s.banks[name] = &bank{
@@ -181,7 +212,7 @@ func New(cfg Config, reg prometheus.Registerer) *Server {
 			captures: map[string]*capture{}, cases: map[string]*chargebackCase{},
 		}
 	}
-	reg.MustRegister(s.requests)
+	reg.MustRegister(s.requests, s.challengeCount)
 	return s
 }
 
@@ -197,6 +228,7 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /v1/test/banks/{bank}/mode", s.setMode)
 	s.chargebackRoutes(mux)
 	s.settlementRoutes(mux)
+	s.issuerRoutes(mux)
 }
 
 // Published test PANs.
@@ -217,11 +249,14 @@ var rangeOutcomes = map[string]string{
 	"05": "processing_error",
 	"06": "approved", // then a fraudulent chargeback, lost when contested
 	"07": "approved", // then a product_not_received chargeback, won when contested
+	"08": "approved", // while the balance covers the amount: funded on payday, drained between
+	"09": "approved", // after a cooldown that starts with the first, declined charge
+	"10": "approved", // only with a passed 3DS challenge (the issuer requires SCA)
 }
 
 var scriptOutcomes = map[string]bool{
 	"approved": true, "insufficient_funds": true, "do_not_honor": true, "stolen_card": true,
-	"processing_error": true, "slow": true, "lost": true,
+	"processing_error": true, "slow": true, "lost": true, "authentication_required": true,
 }
 
 // bankFor runs under s.mu.
@@ -293,9 +328,17 @@ func (s *Server) newCharge(b *bank, req ChargeRequest) (*charge, bool) {
 		c.result = ChargeResponse{Status: "declined", DeclineCode: "processing_error"}
 		return c, false
 	}
+	ch, authenticated := s.verify3DS(req)
+	if req.ThreeDS != nil && !authenticated {
+		c.result = ChargeResponse{Status: "declined", DeclineCode: "authentication_failed"}
+		return c, false
+	}
 	outcome, scripted := s.nextOutcome(req.Card.PAN)
 	if p, ok := s.cfg.Profiles[b.name]; ok && !scripted && outcome == "approved" && draw(b.name, req.AttemptID) < p.Rate {
 		outcome = p.Code
+	}
+	if !scripted && outcome == "approved" {
+		outcome = s.issuerOutcome(req.Card.PAN, req.Amount, authenticated)
 	}
 	if outcome == "lost" {
 		return nil, true
@@ -306,8 +349,11 @@ func (s *Server) newCharge(b *bank, req ChargeRequest) (*charge, bool) {
 	switch outcome {
 	case "approved", "slow":
 		c.result = ChargeResponse{Status: "approved", BankRef: "br_" + uuid.NewString()}
-		b.captures[c.result.BankRef] = &capture{amount: req.Amount, reference: req.Reference, at: c.readyAt}
-		s.planChargeback(b, req.AttemptID, c)
+		b.captures[c.result.BankRef] = &capture{amount: req.Amount, reference: req.Reference, at: c.readyAt, authenticated: authenticated}
+		if ch != nil {
+			ch.usedBy = req.AttemptID
+		}
+		s.planChargeback(b, req.AttemptID, c, authenticated)
 	default:
 		c.result = ChargeResponse{Status: "declined", DeclineCode: outcome}
 	}

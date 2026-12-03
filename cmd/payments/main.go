@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Gandalff2k/PayFlow/internal/contracts"
+	"github.com/Gandalff2k/PayFlow/internal/payments/acs"
 	"github.com/Gandalff2k/PayFlow/internal/payments/app"
 	"github.com/Gandalff2k/PayFlow/internal/payments/bank"
 	"github.com/Gandalff2k/PayFlow/internal/payments/disputes"
@@ -44,6 +45,9 @@ type settings struct {
 	vaultURL, vaultAPIKey     string
 	vaultTimeout              time.Duration
 	recovery                  app.RecoveryConfig
+	acsURL                    string
+	acsTimeout                time.Duration
+	authSweep                 app.AuthSweepConfig
 }
 
 func loadSettings() (settings, error) {
@@ -98,6 +102,16 @@ func loadSettings() (settings, error) {
 	collect(err)
 	s.vaultAPIKey, err = config.Required("VAULT_API_KEY")
 	collect(err)
+	s.acsURL = config.String("ACS_URL", "")
+	s.acsTimeout, err = config.Duration("ACS_TIMEOUT", time.Second)
+	collect(err)
+	s.authSweep.BatchSize = 50
+	s.authSweep.PollInterval, err = config.Duration("AUTH_SWEEP_INTERVAL", time.Second)
+	collect(err)
+	s.authSweep.Lease, err = config.Duration("AUTH_CHECK_LEASE", 30*time.Second)
+	collect(err)
+	s.authSweep.RetryAfter = 5 * time.Second
+	s.authSweep.MaxTries = 5
 	s.vaultTimeout, err = config.Duration("VAULT_TIMEOUT", 200*time.Millisecond)
 	collect(err)
 	if len(errs) > 0 {
@@ -112,6 +126,15 @@ func loadSettings() (settings, error) {
 		return s, errors.New("config: INQUIRY_SCHEDULE needs at least one delay")
 	}
 	return s, nil
+}
+
+// authenticator is nil without ACS_URL: a payment asked to authenticate is then declined
+// authentication_unavailable.
+func authenticator(url string, timeout time.Duration) app.Authenticator {
+	if url == "" {
+		return nil
+	}
+	return acs.New(url, timeout)
 }
 
 func initPayments(ctx context.Context, env platform.Env) (platform.Components, error) {
@@ -149,8 +172,11 @@ func initPayments(ctx context.Context, env platform.Env) (platform.Components, e
 		VaultTimeout:     cfg.vaultTimeout,
 		FailClosed:       config.Set("ANTIFRAUD_FAIL_CLOSED_MERCHANTS"),
 		NoFailover:       config.Set("FAILOVER_DISABLED_MERCHANTS"),
+		ACS:              authenticator(cfg.acsURL, cfg.acsTimeout),
+		ACSTimeout:       cfg.acsTimeout,
 	}, env.Log, env.Registry)
 	recovery := svc.NewRecovery(cfg.recovery, env.Log, env.Registry)
+	authSweep := svc.NewAuthSweep(cfg.authSweep, env.Log, env.Registry)
 	api := httpapi.New(svc, env.Log, env.Registry)
 	relay := outbox.NewRelay(pool, producer, cfg.relay, env.Log, env.Registry)
 	renewalConsumer, err := kafka.NewConsumer(kafka.ConsumerConfig{
@@ -193,6 +219,7 @@ func initPayments(ctx context.Context, env platform.Env) (platform.Components, e
 			{Name: "renewals-consumer", Run: renewalConsumer.Run},
 			{Name: "disputes-consumer", Run: disputeConsumer.Run},
 			{Name: "bank-recovery", Run: recovery.Run},
+			{Name: "auth-sweep", Run: authSweep.Run},
 		},
 		Routes: api.Routes,
 		Close: func() {

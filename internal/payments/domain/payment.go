@@ -2,6 +2,7 @@ package domain
 
 import (
 	"errors"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -11,7 +12,9 @@ import (
 type Status string
 
 const (
-	StatusProcessing        Status = "processing"
+	StatusProcessing Status = "processing"
+	// StatusRequiresAction: waiting for the customer to pass a 3DS challenge.
+	StatusRequiresAction    Status = "requires_action"
 	StatusCaptured          Status = "captured"
 	StatusDeclined          Status = "declined"
 	StatusPartiallyRefunded Status = "partially_refunded"
@@ -62,7 +65,36 @@ const (
 	CodeRiskUnavailable  = "risk_unavailable"
 	CodeCardNotFound     = "card_not_found"
 	CodeVaultUnavailable = "vault_unavailable"
+
+	CodeAuthenticationRequired    = "authentication_required"
+	CodeAuthenticationFailed      = "authentication_failed"
+	CodeAuthenticationAbandoned   = "authentication_abandoned"
+	CodeAuthenticationUnavailable = "authentication_unavailable"
 )
+
+// 3DS: why a challenge was asked for, and how it ended.
+const (
+	AuthReasonRisk   = "risk"
+	AuthReasonIssuer = "issuer"
+
+	AuthAuthenticated = "authenticated"
+	AuthFailed        = "failed"
+	AuthAbandoned     = "abandoned"
+)
+
+// Challenge is a 3DS challenge the ACS created for this payment.
+type Challenge struct {
+	ID        string    `json:"challenge_id"`
+	URL       string    `json:"challenge_url"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+type Authentication struct {
+	Challenge
+	Reason string
+	// Result is empty while the customer is on the challenge.
+	Result string
+}
 
 // CardSummary is all payments keeps of a card: enough to show it, nothing to charge it.
 type CardSummary struct {
@@ -80,16 +112,19 @@ type Customer struct {
 type RiskDecision string
 
 const (
-	RiskApprove RiskDecision = "approve"
-	RiskDecline RiskDecision = "decline"
+	RiskApprove   RiskDecision = "approve"
+	RiskDecline   RiskDecision = "decline"
+	RiskChallenge RiskDecision = "challenge"
 )
 
 // Risk is antifraud's answer, or the merchant's fail policy when antifraud did not answer
 // (Unavailable).
 type Risk struct {
-	Decision    RiskDecision `json:"decision"`
-	Rules       []string     `json:"rules,omitempty"`
-	Unavailable bool         `json:"unavailable,omitempty"`
+	Decision RiskDecision `json:"decision"`
+	Rules    []string     `json:"rules,omitempty"`
+	// Score is antifraud's, 0..100 (stage 9); absent before.
+	Score       int  `json:"score,omitempty"`
+	Unavailable bool `json:"unavailable,omitempty"`
 }
 
 type Decline struct {
@@ -167,7 +202,17 @@ type Payment struct {
 	Refunded money.Amount
 	Refunds  []Refund
 	Disputes []Dispute
-	Version  int
+	// Authentication is the payment's 3DS challenge; there is at most one.
+	Authentication *Authentication
+	Version        int
+}
+
+// Authenticated is the challenge id every attempt after a passed 3DS carries to the bank.
+func (p Payment) Authenticated() string {
+	if p.Authentication != nil && p.Authentication.Result == AuthAuthenticated {
+		return p.Authentication.ID
+	}
+	return ""
 }
 
 func (p Payment) Exists() bool { return p.Version > 0 }

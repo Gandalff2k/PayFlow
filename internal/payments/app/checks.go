@@ -56,6 +56,14 @@ func (s *Service) syncChecks(ctx context.Context, tx pgx.Tx, p domain.Payment, a
 			err = deleteCheck(ctx, tx, e.RefundID)
 		case domain.RefundFailed:
 			err = deleteCheck(ctx, tx, e.RefundID)
+		case domain.AuthenticationRequired:
+			if _, err = tx.Exec(ctx, `INSERT INTO auth_checks (payment_id, due_at) VALUES ($1, $2)`, p.ID, e.ExpiresAt); err != nil {
+				err = fmt.Errorf("insert auth check %s: %w", p.ID, err)
+			}
+		case domain.AuthenticationCompleted:
+			if _, err = tx.Exec(ctx, `DELETE FROM auth_checks WHERE payment_id = $1`, p.ID); err != nil {
+				err = fmt.Errorf("delete auth check %s: %w", p.ID, err)
+			}
 		}
 		if err != nil {
 			return err

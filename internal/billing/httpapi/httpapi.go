@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
@@ -39,6 +40,7 @@ func (h *Handler) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/subscriptions", h.listSubscriptions)
 	mux.HandleFunc("GET /v1/subscriptions/{id}", h.getSubscription)
 	mux.HandleFunc("POST /v1/subscriptions/{id}/cancel", h.cancel)
+	mux.HandleFunc("GET /v1/retry-report", h.retryReport)
 }
 
 func (h *Handler) createPlan(w http.ResponseWriter, r *http.Request) {
@@ -153,6 +155,22 @@ func (h *Handler) getSubscription(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.respondJSON(w, r, endpoint, sub, err)
+}
+
+// retryReport is an ops view across merchants, like the other services' operator endpoints.
+func (h *Handler) retryReport(w http.ResponseWriter, r *http.Request) {
+	const endpoint = "retry_report"
+	var since time.Time
+	if v := r.URL.Query().Get("since"); v != "" {
+		t, err := time.Parse(time.RFC3339, v)
+		if err != nil {
+			h.write(w, endpoint, invalid(map[string]string{"since": "must be an RFC 3339 time"}))
+			return
+		}
+		since = t
+	}
+	rows, err := h.svc.RetryReport(r.Context(), since, r.URL.Query().Get("customer_prefix"))
+	h.respondJSON(w, r, endpoint, map[string]any{"groups": rows}, err)
 }
 
 func (h *Handler) cancel(w http.ResponseWriter, r *http.Request) {

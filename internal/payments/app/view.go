@@ -17,10 +17,12 @@ import (
 
 // snapshot is a payment plus the times the API shows, both derived from the stream.
 type snapshot struct {
-	payment       domain.Payment
-	records       []eventstore.Record
-	createdAt     time.Time
-	updatedAt     time.Time
+	payment   domain.Payment
+	records   []eventstore.Record
+	createdAt time.Time
+	updatedAt time.Time
+	// chargeStart starts the payment's time budget: its creation, or the end of its 3DS challenge.
+	chargeStart   time.Time
 	refundCreated map[uuid.UUID]time.Time
 	refundUpdated map[uuid.UUID]time.Time
 }
@@ -36,8 +38,11 @@ func newSnapshot(records []eventstore.Record) snapshot {
 		return s
 	}
 	s.createdAt, s.updatedAt = records[0].RecordedAt, records[len(records)-1].RecordedAt
+	s.chargeStart = s.createdAt
 	for _, r := range records {
 		switch e := r.Event.(type) {
+		case domain.AuthenticationCompleted:
+			s.chargeStart = r.RecordedAt
 		case domain.RefundStarted:
 			s.refundCreated[e.RefundID] = r.RecordedAt
 			s.refundUpdated[e.RefundID] = r.RecordedAt
@@ -63,6 +68,10 @@ type PaymentJSON struct {
 	// Absent for payments created before vault and for tokens vault did not resolve.
 	Card      domain.CardSummary `json:"card,omitzero"`
 	Initiator string             `json:"initiator"`
+	// NextAction tells the merchant where to send the customer while the payment requires action.
+	NextAction *NextActionJSON `json:"next_action,omitempty"`
+	// ThreeDS is the payment's challenge, once one was asked for.
+	ThreeDS *ThreeDSJSON `json:"three_ds,omitempty"`
 	// Absent for payments created before antifraud existed.
 	Risk *domain.Risk `json:"risk,omitempty"`
 	// Renewals only.
@@ -74,6 +83,19 @@ type PaymentJSON struct {
 	CreatedAt      time.Time       `json:"created_at"`
 	UpdatedAt      time.Time       `json:"updated_at"`
 	Timeline       []TimelineEntry `json:"timeline,omitempty"`
+}
+
+type NextActionJSON struct {
+	Type         string    `json:"type"`
+	ChallengeID  string    `json:"challenge_id"`
+	ChallengeURL string    `json:"challenge_url"`
+	ExpiresAt    time.Time `json:"expires_at"`
+}
+
+type ThreeDSJSON struct {
+	ChallengeID string `json:"challenge_id"`
+	Reason      string `json:"reason"`
+	Result      string `json:"result,omitempty"`
 }
 
 type AttemptJSON struct {
@@ -113,9 +135,15 @@ func (s snapshot) paymentJSON() PaymentJSON {
 	for _, a := range p.Attempts {
 		out.Attempts = append(out.Attempts, AttemptJSON{ID: a.ID, Bank: a.Bank, Status: a.Status, Decline: a.Decline, Inquiries: a.Inquiries})
 	}
-	if p.Status != domain.StatusProcessing && p.Status != domain.StatusDeclined {
+	if feeKnown(p.Status) {
 		fee := p.Fee
 		out.Fee = &fee
+	}
+	if a := p.Authentication; a != nil {
+		out.ThreeDS = &ThreeDSJSON{ChallengeID: a.ID, Reason: a.Reason, Result: a.Result}
+		if p.Status == domain.StatusRequiresAction {
+			out.NextAction = &NextActionJSON{Type: "three_ds_challenge", ChallengeID: a.ID, ChallengeURL: a.URL, ExpiresAt: a.ExpiresAt}
+		}
 	}
 	for _, r := range p.Refunds {
 		out.Refunds = append(out.Refunds, s.refundJSON(r))
@@ -124,6 +152,10 @@ func (s snapshot) paymentJSON() PaymentJSON {
 		out.Disputes = append(out.Disputes, DisputeJSON{ID: d.ID, Status: d.Status, Amount: d.Amount})
 	}
 	return out
+}
+
+func feeKnown(s domain.Status) bool {
+	return s != domain.StatusProcessing && s != domain.StatusRequiresAction && s != domain.StatusDeclined
 }
 
 type DisputeJSON struct {
@@ -169,7 +201,7 @@ func project(ctx context.Context, tx pgx.Tx, s snapshot) error {
 		declineCategory, declineCode = &c, &d.Code
 	}
 	var fee *int64
-	if p.Status != domain.StatusProcessing && p.Status != domain.StatusDeclined {
+	if feeKnown(p.Status) {
 		fee = &p.Fee.Minor
 	}
 	_, err := tx.Exec(ctx, `

@@ -96,13 +96,14 @@ func (s *Server) chargebackRoutes(mux *http.ServeMux) {
 }
 
 // planChargeback runs under s.mu when a charge is approved.
-func (s *Server) planChargeback(b *bank, attemptID string, c *charge) {
+func (s *Server) planChargeback(b *bank, attemptID string, c *charge, authenticated bool) {
 	rest, ok := strings.CutPrefix(c.pan, cardnum.SimulatorPrefix)
 	if !ok || len(c.pan) != cardnum.SimulatorPANLength {
 		return
 	}
 	plan, ok := rangeChargebacks[rest[:2]]
-	if !ok {
+	if !ok || (authenticated && plan.reason == "fraudulent") {
+		// Liability shift: after 3DS the cardholder cannot claim they did not pay.
 		return
 	}
 	s.planned = append(s.planned, plannedChargeback{

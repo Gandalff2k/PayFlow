@@ -48,6 +48,7 @@ func (h *Handler) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/payments", h.createPayment)
 	mux.HandleFunc("POST /v1/payments/{id}/refunds", h.createRefund)
 	mux.HandleFunc("GET /v1/payments/{id}", h.getPayment)
+	mux.HandleFunc("POST /v1/payments/{id}/confirm", h.confirm)
 	mux.HandleFunc("GET /v1/payments", h.listPayments)
 	// Not merchant-scoped: for services inside the platform (disputes finds a chargeback's
 	// merchant here). The edge must not expose /internal/.
@@ -155,6 +156,24 @@ func (h *Handler) createRefund(w http.ResponseWriter, r *http.Request) {
 	resp, err := h.svc.Refund(r.Context(), app.RefundRequest{
 		MerchantID: merchantID, IdempotencyKey: key, PaymentID: paymentID, Amount: amount, Reason: body.Reason,
 	})
+	if err != nil {
+		h.fail(w, r, endpoint, err)
+		return
+	}
+	h.write(w, endpoint, resp)
+}
+
+// confirm needs no Idempotency-Key: it reads the challenge's result from the ACS and moves the
+// payment on only from requires_action, so a repeat returns the payment as it is.
+func (h *Handler) confirm(w http.ResponseWriter, r *http.Request) {
+	const endpoint = "confirm_payment"
+	merchantID := r.Header.Get("X-Merchant-Id")
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil || !merchantIDPattern.MatchString(merchantID) {
+		h.write(w, endpoint, app.ErrorResponse(http.StatusNotFound, "payment_not_found", "payment not found", nil))
+		return
+	}
+	resp, err := h.svc.Confirm(r.Context(), merchantID, id)
 	if err != nil {
 		h.fail(w, r, endpoint, err)
 		return

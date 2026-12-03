@@ -30,12 +30,13 @@ type SubscriptionJSON struct {
 	PaidPeriods   int             `json:"paid_periods"`
 	// CurrentPeriod is the period being paid for: the last paid one while active, the one
 	// awaiting payment otherwise.
-	CurrentPeriod PeriodJSON    `json:"current_period"`
-	NextRenewalAt *time.Time    `json:"next_renewal_at"`
-	EndReason     string        `json:"end_reason,omitempty"`
-	Renewals      []RenewalJSON `json:"renewals,omitempty"`
-	CreatedAt     time.Time     `json:"created_at"`
-	UpdatedAt     time.Time     `json:"updated_at"`
+	CurrentPeriod PeriodJSON      `json:"current_period"`
+	NextRenewalAt *time.Time      `json:"next_renewal_at"`
+	EndReason     string          `json:"end_reason,omitempty"`
+	RetryStrategy domain.Strategy `json:"retry_strategy"`
+	Renewals      []RenewalJSON   `json:"renewals,omitempty"`
+	CreatedAt     time.Time       `json:"created_at"`
+	UpdatedAt     time.Time       `json:"updated_at"`
 }
 
 func subscriptionJSON(r subscriptionRow, renewals []RenewalJSON) SubscriptionJSON {
@@ -49,7 +50,7 @@ func subscriptionJSON(r subscriptionRow, renewals []RenewalJSON) SubscriptionJSO
 		ID: r.ID, MerchantID: r.MerchantID, PlanID: r.PlanID, CustomerRef: r.CustomerRef, Status: r.Status,
 		Amount: r.Amount, Interval: r.Interval, IntervalCount: r.IntervalCount, PaidPeriods: r.PaidPeriods,
 		CurrentPeriod: PeriodJSON{Number: n, Start: start, End: end}, NextRenewalAt: r.NextRenewalAt,
-		EndReason: r.EndReason, Renewals: renewals, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
+		EndReason: r.EndReason, RetryStrategy: r.RetryStrategy, Renewals: renewals, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
 	}
 }
 

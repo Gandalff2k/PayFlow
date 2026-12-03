@@ -31,7 +31,10 @@ func initBilling(ctx context.Context, env platform.Env) (platform.Components, er
 	retries, err3 := config.Durations("BILLING_RETRY_SCHEDULE", []time.Duration{24 * time.Hour, 72 * time.Hour, 120 * time.Hour})
 	poll, err4 := config.Duration("SCHEDULER_POLL_INTERVAL", 500*time.Millisecond)
 	relayCfg, err5 := outbox.RelayConfigFromEnv()
-	if err := errors.Join(err1, err2, err3, err4, err5); err != nil {
+	strategy, err6 := domain.ParseStrategyMode(config.String("BILLING_RETRY_STRATEGY", "fixed"))
+	smart, err7 := domain.ParseSmartRule(config.String("BILLING_SMART_RETRY", "insufficient_funds=payday+1d;*=1d"))
+	paydays, err8 := domain.ParsePaydays(config.String("BILLING_PAYDAYS", "month_days:1,15"))
+	if err := errors.Join(err1, err2, err3, err4, err5, err6, err7, err8); err != nil {
 		return platform.Components{}, fmt.Errorf("config: %w", err)
 	}
 
@@ -44,7 +47,7 @@ func initBilling(ctx context.Context, env platform.Env) (platform.Components, er
 		pool.Close()
 		return platform.Components{}, err
 	}
-	svc := app.NewService(pool, domain.RetryPolicy(retries), env.Registry)
+	svc := app.NewService(pool, domain.Retries{Fixed: retries, Smart: smart, Paydays: paydays}, strategy, env.Registry)
 	outcomes, err := kafka.NewConsumer(kafka.ConsumerConfig{
 		Brokers: brokers,
 		Group:   consumer.Name,

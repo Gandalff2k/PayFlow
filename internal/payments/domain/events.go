@@ -104,22 +104,36 @@ type DisputeClosed struct {
 	Outcome   DisputeStatus `json:"outcome"`
 }
 
-func (PaymentCreated) EventType() string      { return "PaymentCreated" }
-func (RiskAssessed) EventType() string        { return "RiskAssessed" }
-func (AttemptStarted) EventType() string      { return "AttemptStarted" }
-func (AttemptApproved) EventType() string     { return "AttemptApproved" }
-func (AttemptDeclined) EventType() string     { return "AttemptDeclined" }
-func (AttemptTimedOut) EventType() string     { return "AttemptTimedOut" }
-func (InquiryInconclusive) EventType() string { return "InquiryInconclusive" }
-func (ReversalStarted) EventType() string     { return "ReversalStarted" }
-func (AttemptReversed) EventType() string     { return "AttemptReversed" }
-func (PaymentCaptured) EventType() string     { return "PaymentCaptured" }
-func (PaymentDeclined) EventType() string     { return "PaymentDeclined" }
-func (RefundStarted) EventType() string       { return "RefundStarted" }
-func (RefundCompleted) EventType() string     { return "RefundCompleted" }
-func (RefundFailed) EventType() string        { return "RefundFailed" }
-func (DisputeOpened) EventType() string       { return "DisputeOpened" }
-func (DisputeClosed) EventType() string       { return "DisputeClosed" }
+// AuthenticationRequired: the payment waits for the customer to pass a 3DS challenge, asked for by
+// antifraud (risk) or by the issuer's decline (issuer).
+type AuthenticationRequired struct {
+	Challenge
+	Reason string `json:"reason"`
+}
+
+type AuthenticationCompleted struct {
+	ChallengeID string `json:"challenge_id"`
+	Result      string `json:"result"`
+}
+
+func (AuthenticationRequired) EventType() string  { return "AuthenticationRequired" }
+func (AuthenticationCompleted) EventType() string { return "AuthenticationCompleted" }
+func (PaymentCreated) EventType() string          { return "PaymentCreated" }
+func (RiskAssessed) EventType() string            { return "RiskAssessed" }
+func (AttemptStarted) EventType() string          { return "AttemptStarted" }
+func (AttemptApproved) EventType() string         { return "AttemptApproved" }
+func (AttemptDeclined) EventType() string         { return "AttemptDeclined" }
+func (AttemptTimedOut) EventType() string         { return "AttemptTimedOut" }
+func (InquiryInconclusive) EventType() string     { return "InquiryInconclusive" }
+func (ReversalStarted) EventType() string         { return "ReversalStarted" }
+func (AttemptReversed) EventType() string         { return "AttemptReversed" }
+func (PaymentCaptured) EventType() string         { return "PaymentCaptured" }
+func (PaymentDeclined) EventType() string         { return "PaymentDeclined" }
+func (RefundStarted) EventType() string           { return "RefundStarted" }
+func (RefundCompleted) EventType() string         { return "RefundCompleted" }
+func (RefundFailed) EventType() string            { return "RefundFailed" }
+func (DisputeOpened) EventType() string           { return "DisputeOpened" }
+func (DisputeClosed) EventType() string           { return "DisputeClosed" }
 
 // SchemaVersion of every payments domain event; bumped per type when a payload changes meaning.
 const SchemaVersion = 1
@@ -145,22 +159,24 @@ func Decode(eventType string, payload []byte) (Event, error) {
 }
 
 var decoders = map[string]func([]byte) (Event, error){
-	PaymentCreated{}.EventType():      decodeAs[PaymentCreated],
-	RiskAssessed{}.EventType():        decodeAs[RiskAssessed],
-	AttemptStarted{}.EventType():      decodeAs[AttemptStarted],
-	AttemptApproved{}.EventType():     decodeAs[AttemptApproved],
-	AttemptDeclined{}.EventType():     decodeAs[AttemptDeclined],
-	AttemptTimedOut{}.EventType():     decodeAs[AttemptTimedOut],
-	InquiryInconclusive{}.EventType(): decodeAs[InquiryInconclusive],
-	ReversalStarted{}.EventType():     decodeAs[ReversalStarted],
-	AttemptReversed{}.EventType():     decodeAs[AttemptReversed],
-	PaymentCaptured{}.EventType():     decodeAs[PaymentCaptured],
-	PaymentDeclined{}.EventType():     decodeAs[PaymentDeclined],
-	RefundStarted{}.EventType():       decodeAs[RefundStarted],
-	RefundCompleted{}.EventType():     decodeAs[RefundCompleted],
-	RefundFailed{}.EventType():        decodeAs[RefundFailed],
-	DisputeOpened{}.EventType():       decodeAs[DisputeOpened],
-	DisputeClosed{}.EventType():       decodeAs[DisputeClosed],
+	PaymentCreated{}.EventType():          decodeAs[PaymentCreated],
+	RiskAssessed{}.EventType():            decodeAs[RiskAssessed],
+	AttemptStarted{}.EventType():          decodeAs[AttemptStarted],
+	AttemptApproved{}.EventType():         decodeAs[AttemptApproved],
+	AttemptDeclined{}.EventType():         decodeAs[AttemptDeclined],
+	AttemptTimedOut{}.EventType():         decodeAs[AttemptTimedOut],
+	InquiryInconclusive{}.EventType():     decodeAs[InquiryInconclusive],
+	ReversalStarted{}.EventType():         decodeAs[ReversalStarted],
+	AttemptReversed{}.EventType():         decodeAs[AttemptReversed],
+	PaymentCaptured{}.EventType():         decodeAs[PaymentCaptured],
+	PaymentDeclined{}.EventType():         decodeAs[PaymentDeclined],
+	RefundStarted{}.EventType():           decodeAs[RefundStarted],
+	RefundCompleted{}.EventType():         decodeAs[RefundCompleted],
+	RefundFailed{}.EventType():            decodeAs[RefundFailed],
+	DisputeOpened{}.EventType():           decodeAs[DisputeOpened],
+	DisputeClosed{}.EventType():           decodeAs[DisputeClosed],
+	AuthenticationRequired{}.EventType():  decodeAs[AuthenticationRequired],
+	AuthenticationCompleted{}.EventType(): decodeAs[AuthenticationCompleted],
 }
 
 func decodeAs[T Event](payload []byte) (Event, error) {

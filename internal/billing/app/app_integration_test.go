@@ -50,9 +50,19 @@ type env struct {
 }
 
 func setup(t *testing.T) env {
+	return setupWith(t, domain.StrategyMode(domain.StrategyFixed))
+}
+
+var smartRule = domain.SmartRule{
+	Codes:   map[string]domain.RetryRule{"insufficient_funds": {AfterPayday: true, Offset: 5 * time.Minute}},
+	Default: domain.RetryRule{Offset: 2 * time.Hour},
+}
+
+func setupWith(t *testing.T, mode domain.StrategyMode) env {
 	t.Helper()
 	_, pool := pg.NewDatabase(t, migrations.Billing())
-	svc := app.NewService(pool, domain.RetryPolicy{time.Hour, time.Hour}, prometheus.NewRegistry())
+	retries := domain.Retries{Fixed: domain.RetryPolicy{time.Hour, time.Hour}, Smart: smartRule, Paydays: domain.Every(24 * time.Hour)}
+	svc := app.NewService(pool, retries, mode, prometheus.NewRegistry())
 	w := scheduler.NewWorker(pool, scheduler.Config{PollInterval: 20 * time.Millisecond, BatchSize: 10, MaxAttempts: 3, BaseBackoff: time.Second},
 		map[string]scheduler.Handler{app.TaskRenewal: svc.RenewalDue}, slog.New(slog.DiscardHandler), prometheus.NewRegistry())
 	ctx, cancel := context.WithCancel(context.Background())
@@ -67,6 +77,11 @@ func setup(t *testing.T) env {
 
 func (e env) subscription(token string) uuid.UUID {
 	e.t.Helper()
+	return e.subscriptionFor(token, "cus_1")
+}
+
+func (e env) subscriptionFor(token, customer string) uuid.UUID {
+	e.t.Helper()
 	plan, err := e.svc.CreatePlan(e.t.Context(), "m_b", "plan-"+token, app.PlanInput{
 		Name: "Pro", Amount: money.New(999, money.USD), Interval: domain.IntervalMonth, IntervalCount: 1,
 	})
@@ -75,7 +90,7 @@ func (e env) subscription(token string) uuid.UUID {
 	}
 	var p app.Plan
 	_ = json.Unmarshal(plan.Body, &p)
-	resp, err := e.svc.CreateSubscription(e.t.Context(), "m_b", "sub-"+token, app.SubscriptionInput{PlanID: p.ID, CustomerRef: "cus_1", CardToken: token})
+	resp, err := e.svc.CreateSubscription(e.t.Context(), "m_b", "sub-"+token, app.SubscriptionInput{PlanID: p.ID, CustomerRef: customer, CardToken: token})
 	if err != nil || resp.Status != http.StatusCreated {
 		e.t.Fatalf("subscription: %d %s %v", resp.Status, resp.Body, err)
 	}
@@ -147,8 +162,12 @@ func captured(renewalID uuid.UUID) (string, any) {
 }
 
 func declined(renewalID uuid.UUID, category string) (string, any) {
+	return declinedWith(renewalID, category, "insufficient_funds")
+}
+
+func declinedWith(renewalID uuid.UUID, category, code string) (string, any) {
 	return contracts.TypePaymentDeclined, contracts.PaymentDeclined{PaymentID: uuid.New(), MerchantID: "m_b", RenewalID: &renewalID, Amount: money.New(999, money.USD),
-		Decline: contracts.Decline{Category: category, Code: "insufficient_funds", Bank: "bank_a"}}
+		Decline: contracts.Decline{Category: category, Code: code, Bank: "bank_a"}}
 }
 
 func (e env) outboxTypes(id uuid.UUID) []string {
@@ -260,7 +279,7 @@ func TestPaymentWithoutRenewalIsIgnored(t *testing.T) {
 func TestCancelWhileRenewalTaskRuns(t *testing.T) {
 	ctx := t.Context()
 	_, pool := pg.NewDatabase(t, migrations.Billing())
-	svc := app.NewService(pool, domain.RetryPolicy{time.Hour}, prometheus.NewRegistry())
+	svc := app.NewService(pool, domain.Retries{Fixed: domain.RetryPolicy{time.Hour}}, domain.StrategyMode(domain.StrategyFixed), prometheus.NewRegistry())
 	planResp, err := svc.CreatePlan(ctx, "m_c", "plan", app.PlanInput{Name: "Pro", Amount: money.New(999, money.USD), Interval: domain.IntervalMonth, IntervalCount: 1})
 	if err != nil {
 		t.Fatal(err)
@@ -374,4 +393,82 @@ func count(xs []string, x string) int {
 		}
 	}
 	return n
+}
+
+func TestSmartRetryWaitsForPayday(t *testing.T) {
+	e := setupWith(t, domain.StrategyMode(domain.StrategySmart))
+	id := e.subscription("tok_payday")
+	if got := e.get(id).RetryStrategy; got != domain.StrategySmart {
+		t.Fatalf("strategy %s", got)
+	}
+	declinedAt := time.Now()
+	typ, data := declinedWith(e.pendingRenewal(id, 1, 1), "soft", "insufficient_funds")
+	e.deliverAt(declinedAt, typ, data)
+	want := domain.Every(24 * time.Hour).Next(declinedAt).Add(5 * time.Minute)
+	if s := e.get(id); s.NextRenewalAt == nil || s.NextRenewalAt.Sub(want).Abs() > time.Second {
+		t.Fatalf("insufficient_funds retry at %v, want the payday %v", s.NextRenewalAt, want)
+	}
+
+	other := e.subscription("tok_dnh")
+	typ, data = declinedWith(e.pendingRenewal(other, 1, 1), "soft", "do_not_honor")
+	e.deliverAt(declinedAt, typ, data)
+	if s := e.get(other); s.NextRenewalAt == nil || s.NextRenewalAt.Sub(declinedAt.Add(2*time.Hour)).Abs() > time.Second {
+		t.Fatalf("other code retry at %v, want the default delay", s.NextRenewalAt)
+	}
+}
+
+func TestABSplitAndRetryReport(t *testing.T) {
+	e := setupWith(t, domain.StrategyAB)
+	groups := map[domain.Strategy][]uuid.UUID{}
+	for i := 0; len(groups[domain.StrategyFixed]) < 2 || len(groups[domain.StrategySmart]) < 2; i++ {
+		id := e.subscriptionFor(fmt.Sprintf("tok_%d", i), "payday-"+fmt.Sprint(i))
+		st := e.get(id).RetryStrategy
+		groups[st] = append(groups[st], id)
+		if i > 50 {
+			t.Fatal("ab split put 50 subscriptions in one group")
+		}
+	}
+	// Per group: one period recovered by its first retry, one that ran out of retries.
+	for _, st := range []domain.Strategy{domain.StrategyFixed, domain.StrategySmart} {
+		recovered, lost := groups[st][0], groups[st][1]
+		e.deliver(declined(e.pendingRenewal(recovered, 1, 1), "soft"))
+		e.makeDue(recovered)
+		e.deliver(captured(e.pendingRenewal(recovered, 1, 2)))
+
+		e.deliver(declined(e.pendingRenewal(lost, 1, 1), "soft"))
+		for attempt := 2; attempt <= 3; attempt++ {
+			e.makeDue(lost)
+			e.deliver(declined(e.pendingRenewal(lost, 1, attempt), "soft"))
+		}
+		if s := e.get(lost); s.Status != domain.StatusSuspended {
+			t.Fatalf("%s: after three declines %s", st, s.Status)
+		}
+	}
+	open := e.subscriptionFor("tok_open", "other-1")
+	e.deliver(declined(e.pendingRenewal(open, 1, 1), "soft"))
+
+	rows, err := e.svc.RetryReport(t.Context(), time.Time{}, "payday-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("want a row per strategy, got %+v", rows)
+	}
+	for _, r := range rows {
+		if r.FailedPeriods != 2 || r.FailedAmount != 1998 || r.RecoveredPeriods != 1 || r.RecoveredAmount != 999 ||
+			r.Retries != 3 || r.OpenPeriods != 0 || r.RecoveryRate != 0.5 || r.MedianSecondsToRecov == nil {
+			t.Fatalf("%s: %+v", r.Strategy, r)
+		}
+	}
+	all, err := e.svc.RetryReport(t.Context(), time.Time{}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var openPeriods int64
+	for _, r := range all {
+		openPeriods += r.OpenPeriods
+	}
+	if openPeriods != 1 {
+		t.Fatalf("the period waiting for its retry must be open: %+v", all)
+	}
 }

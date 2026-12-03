@@ -66,9 +66,14 @@ var bankNames = []string{"bank_a", "bank_b", "bank_c"}
 
 func setup(t *testing.T, latency time.Duration) env {
 	t.Helper()
+	return setupSim(t, banksim.Config{Banks: bankNames, Latency: latency, SlowDelay: slowDelay})
+}
+
+func setupSim(t *testing.T, sim banksim.Config) env {
+	t.Helper()
 	_, pool := pg.NewDatabase(t, migrations.Payments())
 	mux := http.NewServeMux()
-	banksim.New(banksim.Config{Banks: bankNames, Latency: latency, SlowDelay: slowDelay}, prometheus.NewRegistry()).Routes(mux)
+	banksim.New(sim, prometheus.NewRegistry()).Routes(mux)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	var endpoints []bank.Endpoint
@@ -399,8 +404,8 @@ type crashingBank struct{ *bank.Client }
 
 var errCrash = errors.New("process died")
 
-func (c crashingBank) Charge(ctx context.Context, attemptID, paymentID uuid.UUID, cd card.Card, amount money.Amount) (bank.ChargeResult, error) {
-	if _, err := c.Client.Charge(ctx, attemptID, paymentID, cd, amount); err != nil {
+func (c crashingBank) Charge(ctx context.Context, attemptID, paymentID uuid.UUID, cd card.Card, amount money.Amount, threeDS string) (bank.ChargeResult, error) {
+	if _, err := c.Client.Charge(ctx, attemptID, paymentID, cd, amount, threeDS); err != nil {
 		return bank.ChargeResult{}, err
 	}
 	return bank.ChargeResult{}, errCrash

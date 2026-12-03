@@ -25,8 +25,9 @@ import (
 	"github.com/Gandalff2k/PayFlow/internal/platform/outbox"
 )
 
+// Bank charges with threeDS, the id of a passed 3DS challenge, or "".
 type Bank interface {
-	Charge(ctx context.Context, attemptID, paymentID uuid.UUID, c card.Card, amount money.Amount) (bank.ChargeResult, error)
+	Charge(ctx context.Context, attemptID, paymentID uuid.UUID, c card.Card, amount money.Amount, threeDS string) (bank.ChargeResult, error)
 	Inquire(ctx context.Context, attemptID uuid.UUID) (bank.InquiryResult, error)
 	Reverse(ctx context.Context, attemptID uuid.UUID) error
 	Refund(ctx context.Context, refundID uuid.UUID, bankRef string, amount money.Amount) (bank.RefundResult, error)
@@ -48,6 +49,10 @@ type Config struct {
 	FailClosed map[string]bool
 	// NoFailover lists merchants whose payments stop at the first bank's decline.
 	NoFailover map[string]bool
+	// ACS creates and reads 3DS challenges; without it a challenge cannot start and the payment
+	// is declined authentication_unavailable.
+	ACS        Authenticator
+	ACSTimeout time.Duration
 }
 
 // A failover attempt shorter than this would mostly time out, and a timeout cannot fail over.
@@ -70,6 +75,9 @@ type Service struct {
 
 	vaultCalls    *prometheus.CounterVec
 	vaultDuration prometheus.Histogram
+
+	threeDS         *prometheus.CounterVec
+	threeDSDuration prometheus.Histogram
 }
 
 func NewService(pool *pgxpool.Pool, banks map[string]Bank, risk RiskChecker, cards card.Resolver, cfg Config, log *slog.Logger, reg prometheus.Registerer) *Service {
@@ -96,7 +104,14 @@ func NewService(pool *pgxpool.Pool, banks map[string]Bank, risk RiskChecker, car
 		Name: "payments_vault_call_duration_seconds", Help: "Detokenize duration seen by payments.",
 		Buckets: []float64{.001, .0025, .005, .01, .025, .05, .1, .2, .5},
 	})
-	reg.MustRegister(s.attempts, s.failovers, s.riskChecks, s.riskDuration, s.vaultCalls, s.vaultDuration)
+	s.threeDS = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "payments_3ds_total", Help: "3DS challenges by why they were asked for and how they ended (started, authenticated, failed, abandoned, unavailable).",
+	}, []string{"reason", "result"})
+	s.threeDSDuration = prometheus.NewHistogram(prometheus.HistogramOpts{
+		Name: "payments_3ds_duration_seconds", Help: "From requires_action to the challenge's result.",
+		Buckets: []float64{1, 2, 5, 10, 20, 30, 60, 120, 300, 600},
+	})
+	reg.MustRegister(s.attempts, s.failovers, s.riskChecks, s.riskDuration, s.vaultCalls, s.vaultDuration, s.threeDS, s.threeDSDuration)
 	return s
 }
 
@@ -201,18 +216,31 @@ func (s *Service) createPayment(ctx context.Context, req ChargeRequest, paymentI
 	if err != nil {
 		return snapshot{}, nil, Response{}, err
 	}
-	var risk domain.Risk
+	var (
+		risk      domain.Risk
+		challenge *domain.Challenge
+	)
 	if cardDecline == "" {
 		risk = s.assessRisk(ctx, RiskRequest{
 			PaymentID: paymentID, MerchantID: req.MerchantID, Amount: req.Amount, CardToken: req.CardToken,
 			CardFingerprint: c.Fingerprint, Initiator: req.Initiator, Customer: req.Customer,
 		})
 	}
+	if risk.Decision == domain.RiskChallenge {
+		if req.Initiator != domain.InitiatorCustomer {
+			// No cardholder to challenge; antifraud should not ask, and a renewal must not stop.
+			s.log.WarnContext(ctx, "antifraud asked to challenge a merchant-initiated payment; approving")
+			risk.Decision = domain.RiskApprove
+		} else {
+			challenge = s.newChallenge(ctx, c, req.Amount, req.MerchantID, domain.AuthReasonRisk)
+		}
+	}
 	events, err := domain.Decide(domain.Payment{}, domain.Create{
 		PaymentID: paymentID, AttemptID: attemptID, MerchantID: req.MerchantID, Amount: req.Amount,
 		CardToken: req.CardToken, Card: domain.CardSummary{Last4: c.Last4, Brand: c.Brand},
 		Description: req.Description, Customer: req.Customer, Bank: firstBank, Initiator: req.Initiator,
 		SubscriptionID: req.SubscriptionID, RenewalID: req.RenewalID, CardDecline: cardDecline, Risk: risk,
+		Challenge: challenge,
 	})
 	if err != nil {
 		return snapshot{}, nil, Response{}, err
@@ -240,7 +268,7 @@ func (s *Service) createPayment(ctx context.Context, req ChargeRequest, paymentI
 		if txErr = outbox.Write(ctx, tx, msgs...); txErr != nil {
 			return txErr
 		}
-		if created.payment.Status == domain.StatusDeclined {
+		if created.payment.Status == domain.StatusDeclined || created.payment.Status == domain.StatusRequiresAction {
 			resp = renderCharge(created)
 			return s.idem.Complete(ctx, tx, req.MerchantID, req.IdempotencyKey, resp.Status, resp.Body)
 		}
@@ -263,7 +291,7 @@ func (s *Service) continueCharge(ctx context.Context, merchantID, key string, sn
 	}
 	work, cancel := s.detached(ctx)
 	defer cancel()
-	budgetEnd := snap.createdAt.Add(s.cfg.PaymentBudget)
+	budgetEnd := snap.chargeStart.Add(s.cfg.PaymentBudget)
 	for firstCall := true; ; firstCall = false {
 		a := snap.payment.Attempt()
 		if a.Status != domain.AttemptStatusStarted {
@@ -304,7 +332,7 @@ func (s *Service) chargeAttempt(ctx context.Context, p domain.Payment, c card.Ca
 	if !ok {
 		return nil, fmt.Errorf("attempt %s: unknown bank %s", a.ID, a.Bank)
 	}
-	result, err := b.Charge(ctx, a.ID, p.ID, c, p.Amount)
+	result, err := b.Charge(ctx, a.ID, p.ID, c, p.Amount, p.Authenticated())
 	var code string
 	switch {
 	case errors.Is(err, bank.ErrNotSent):
@@ -323,6 +351,11 @@ func (s *Service) chargeAttempt(ctx context.Context, p domain.Payment, c card.Ca
 		code = result.DeclineCode
 	}
 	cmd := domain.RecordDecline{AttemptID: a.ID, Code: code}
+	if code == domain.CodeAuthenticationRequired && p.Initiator == domain.InitiatorCustomer && p.Authentication == nil {
+		cmd.StepUp = s.newChallenge(ctx, c, p.Amount, p.MerchantID, domain.AuthReasonIssuer)
+		cmd.StepUpUnavailable = cmd.StepUp == nil
+		return cmd, nil
+	}
 	if !domain.FailsOver(code) || s.cfg.NoFailover[p.MerchantID] || budgetEnd.Sub(s.now()) < minAttemptTime {
 		return cmd, nil
 	}
@@ -507,13 +540,13 @@ func (s *Service) record(ctx context.Context, merchantID, key string, paymentID 
 					return nil
 				}
 				resp = render(next)
-				return s.idem.Complete(ctx, tx, merchantID, key, resp.Status, resp.Body)
+				return s.complete(ctx, tx, merchantID, key, resp)
 			}
 			if err != nil || next.payment.Attempt().Status == domain.AttemptStatusStarted {
 				return err
 			}
 			resp = render(next)
-			return s.idem.Complete(ctx, tx, merchantID, key, resp.Status, resp.Body)
+			return s.complete(ctx, tx, merchantID, key, resp)
 		})
 		if errors.Is(err, eventstore.ErrVersionConflict) {
 			continue
@@ -566,10 +599,22 @@ func (s *Service) detached(ctx context.Context) (context.Context, context.Cancel
 }
 
 func (s *Service) finish(ctx context.Context, merchantID, key string, resp Response) (Response, error) {
+	if key == "" {
+		return resp, nil
+	}
 	err := db.InTx(ctx, s.pool, func(tx pgx.Tx) error {
 		return s.idem.Complete(ctx, tx, merchantID, key, resp.Status, resp.Body)
 	})
 	return resp, err
+}
+
+// complete stores the response under the request's idempotency key. The charge after a 3DS
+// challenge runs outside the request that created the payment, under no key ("").
+func (s *Service) complete(ctx context.Context, tx pgx.Tx, merchantID, key string, resp Response) error {
+	if key == "" {
+		return nil
+	}
+	return s.idem.Complete(ctx, tx, merchantID, key, resp.Status, resp.Body)
 }
 
 func (s *Service) Get(ctx context.Context, merchantID string, id uuid.UUID) (PaymentJSON, bool, error) {
@@ -666,7 +711,7 @@ func refundRejection(err error, status domain.Status) (resp Response, stored, ok
 
 func renderCharge(snap snapshot) Response {
 	status := http.StatusCreated
-	if snap.payment.Status == domain.StatusProcessing {
+	if snap.payment.Status == domain.StatusProcessing || snap.payment.Status == domain.StatusRequiresAction {
 		status = http.StatusAccepted
 	}
 	return jsonResponse(status, snap.paymentJSON(), string(snap.payment.Status))

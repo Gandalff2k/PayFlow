@@ -26,18 +26,22 @@ import (
 const TaskRenewal = "renewal"
 
 type Service struct {
-	pool    *pgxpool.Pool
-	idem    idempotency.Store
-	retries domain.RetryPolicy
-	now     func() time.Time
+	pool     *pgxpool.Pool
+	idem     idempotency.Store
+	retries  domain.Retries
+	strategy domain.StrategyMode
+	now      func() time.Time
 
 	transitions *prometheus.CounterVec
 	renewals    *prometheus.CounterVec
+	retried     *prometheus.CounterVec
+	recovered   *prometheus.CounterVec
+	failed      *prometheus.CounterVec
 }
 
-func NewService(pool *pgxpool.Pool, retries domain.RetryPolicy, reg prometheus.Registerer) *Service {
+func NewService(pool *pgxpool.Pool, retries domain.Retries, strategy domain.StrategyMode, reg prometheus.Registerer) *Service {
 	s := &Service{
-		pool: pool, retries: retries, now: time.Now,
+		pool: pool, retries: retries, strategy: strategy, now: time.Now,
 		// Plan and subscription creation finish in one transaction, so a key is never left in
 		// progress and the lease only matters in theory.
 		idem: idempotency.Store{Lease: 30 * time.Second},
@@ -47,8 +51,17 @@ func NewService(pool *pgxpool.Pool, retries domain.RetryPolicy, reg prometheus.R
 		renewals: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "billing_renewals_total", Help: "Renewal outcomes received from payments.",
 		}, []string{"result"}),
+		retried: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "billing_retries_total", Help: "Retry attempts of declined renewals by strategy, the code that led to the retry, and outcome.",
+		}, []string{"strategy", "code", "outcome"}),
+		recovered: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "billing_recovered_minor_total", Help: "Amount of failed renewals a retry captured, in minor units.",
+		}, []string{"strategy", "currency"}),
+		failed: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "billing_failed_minor_total", Help: "Amount of renewals whose first attempt was declined, in minor units.",
+		}, []string{"strategy", "currency"}),
 	}
-	reg.MustRegister(s.transitions, s.renewals)
+	reg.MustRegister(s.transitions, s.renewals, s.retried, s.recovered, s.failed)
 	return s
 }
 
@@ -101,6 +114,7 @@ func (s *Service) CreateSubscription(ctx context.Context, merchantID, key string
 		sub := domain.Subscription{
 			ID: id, MerchantID: merchantID, PlanID: plan.ID, CustomerRef: in.CustomerRef, CardToken: in.CardToken,
 			Status: domain.StatusIncomplete, AnchorAt: s.now().UTC().Truncate(time.Microsecond),
+			RetryStrategy: s.strategy.Assign(id),
 		}
 		if err = insertSubscription(ctx, tx, sub); err != nil {
 			return Response{}, err
@@ -341,7 +355,35 @@ func (s *Service) ApplyOutcome(ctx context.Context, tx pgx.Tx, renewalID uuid.UU
 	default:
 		s.renewals.WithLabelValues("hard_declined").Inc()
 	}
+	if err = s.countRecovery(ctx, tx, row.Subscription, r, o); err != nil {
+		return err
+	}
 	return s.commitTransition(ctx, tx, row.Subscription, t, causation)
+}
+
+// countRecovery feeds the H2 counters: what failed on the first attempt, and what a retry got
+// back, labelled with the code of the decline the retry answered.
+func (s *Service) countRecovery(ctx context.Context, tx pgx.Tx, sub domain.Subscription, r domain.Renewal, o domain.Outcome) error {
+	strategy, currency := string(sub.RetryStrategy), sub.Amount.Currency.Code()
+	if r.Attempt == 1 {
+		if !o.Captured {
+			s.failed.WithLabelValues(strategy, currency).Add(float64(sub.Amount.Minor))
+		}
+		return nil
+	}
+	var prevCode string
+	if err := tx.QueryRow(ctx, `
+		SELECT coalesce(decline_code, '') FROM renewals WHERE subscription_id = $1 AND period = $2 AND attempt = $3`,
+		r.SubscriptionID, r.Period, r.Attempt-1).Scan(&prevCode); err != nil {
+		return fmt.Errorf("previous attempt: %w", err)
+	}
+	outcome := "declined"
+	if o.Captured {
+		outcome = "captured"
+		s.recovered.WithLabelValues(strategy, currency).Add(float64(sub.Amount.Minor))
+	}
+	s.retried.WithLabelValues(strategy, prevCode, outcome).Inc()
+	return nil
 }
 
 func (s *Service) commitTransition(ctx context.Context, tx pgx.Tx, before domain.Subscription, t domain.Transition, causation string) error {
