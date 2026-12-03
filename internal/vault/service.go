@@ -2,17 +2,20 @@ package vault
 
 import (
 	"context"
+	"fmt"
 	"time"
+
+	"github.com/Gandalff2k/PayFlow/internal/platform/keyring"
 )
 
 type Service struct {
 	store       *Store
-	keys        *Keyring
+	keys        *keyring.Keyring
 	fingerprint Fingerprinter
 	now         func() time.Time
 }
 
-func NewService(store *Store, keys *Keyring, fingerprint Fingerprinter) *Service {
+func NewService(store *Store, keys *keyring.Keyring, fingerprint Fingerprinter) *Service {
 	return &Service{store: store, keys: keys, fingerprint: fingerprint, now: time.Now}
 }
 
@@ -48,7 +51,7 @@ func (s *Service) Detokenize(ctx context.Context, token string) (Detokenized, bo
 	}
 	pan, err := s.keys.Open(r.keyID, token, r.nonce, r.ciphertext)
 	if err != nil {
-		return Detokenized{}, false, err
+		return Detokenized{}, false, fmt.Errorf("card %s: %w", token, err)
 	}
 	return Detokenized{
 		PAN: string(pan), ExpMonth: r.expMonth, ExpYear: r.expYear, Last4: r.last4, Brand: r.brand,

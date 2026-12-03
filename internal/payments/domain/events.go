@@ -2,6 +2,7 @@ package domain
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
@@ -20,7 +21,10 @@ type PaymentCreated struct {
 	CardToken   string       `json:"card_token"`
 	Card        CardSummary  `json:"card,omitzero"`
 	Description string       `json:"description,omitempty"`
-	Customer    Customer     `json:"customer,omitzero"`
+	// Customer is in plaintext only in v1 events; from v2 it is stored as CustomerSealed and
+	// filled in on read.
+	Customer       Customer        `json:"customer,omitzero"`
+	CustomerSealed *SealedCustomer `json:"customer_sealed,omitempty"`
 	// Absent in stage 1 events, which were all customer-initiated.
 	Initiator      Initiator  `json:"initiator,omitempty"`
 	SubscriptionID *uuid.UUID `json:"subscription_id,omitempty"`
@@ -135,8 +139,22 @@ func (RefundFailed) EventType() string            { return "RefundFailed" }
 func (DisputeOpened) EventType() string           { return "DisputeOpened" }
 func (DisputeClosed) EventType() string           { return "DisputeClosed" }
 
-// SchemaVersion of every payments domain event; bumped per type when a payload changes meaning.
-const SchemaVersion = 1
+// schemaVersions holds the current schema version of each event type that has changed; every
+// other type is at version 1. An additive field with a safe zero value does not bump a version.
+var schemaVersions = map[string]int{
+	RiskAssessed{}.EventType():   2,
+	PaymentCreated{}.EventType(): 2,
+}
+
+func SchemaVersion(eventType string) int {
+	if v, ok := schemaVersions[eventType]; ok {
+		return v
+	}
+	return 1
+}
+
+// ErrFutureVersion: the event was written by newer code than this one (a rollback after a deploy).
+var ErrFutureVersion = errors.New("event schema version newer than this code")
 
 func Encode(e Event) (string, []byte, error) {
 	b, err := json.Marshal(e)
@@ -146,16 +164,31 @@ func Encode(e Event) (string, []byte, error) {
 	return e.EventType(), b, nil
 }
 
-func Decode(eventType string, payload []byte) (Event, error) {
+// Decode upcasts a payload stored at version to the type's current version, then decodes it.
+// upcasted is how many versions it was lifted.
+func Decode(eventType string, version int, payload []byte) (e Event, upcasted int, err error) {
 	decode, ok := decoders[eventType]
 	if !ok {
-		return nil, fmt.Errorf("unknown event type %q", eventType)
+		return nil, 0, fmt.Errorf("unknown event type %q", eventType)
 	}
-	e, err := decode(payload)
-	if err != nil {
-		return nil, fmt.Errorf("decode %s: %w", eventType, err)
+	current := SchemaVersion(eventType)
+	if version > current {
+		return nil, 0, fmt.Errorf("%w: %s v%d, code knows v%d", ErrFutureVersion, eventType, version, current)
 	}
-	return e, nil
+	for v := version; v < current; v++ {
+		up, ok := upcasters[eventType][v]
+		if !ok {
+			return nil, 0, fmt.Errorf("no upcaster for %s v%d", eventType, v)
+		}
+		if payload, err = up(payload); err != nil {
+			return nil, 0, fmt.Errorf("upcast %s v%d: %w", eventType, v, err)
+		}
+		upcasted++
+	}
+	if e, err = decode(payload); err != nil {
+		return nil, 0, fmt.Errorf("decode %s: %w", eventType, err)
+	}
+	return e, upcasted, nil
 }
 
 var decoders = map[string]func([]byte) (Event, error){

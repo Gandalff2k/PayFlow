@@ -398,6 +398,7 @@ func Apply(p Payment, e Event) Payment {
 		p.Card = ev.Card
 		p.Description = ev.Description
 		p.Customer = ev.Customer
+		p.CustomerSealed = ev.CustomerSealed
 		p.Initiator = ev.Initiator
 		if p.Initiator == "" {
 			p.Initiator = InitiatorCustomer
@@ -413,7 +414,7 @@ func Apply(p Payment, e Event) Payment {
 		p.Refunded = money.Zero(ev.Amount.Currency)
 	case RiskAssessed:
 		risk := ev.Risk
-		risk.Rules = slices.Clone(ev.Rules)
+		risk.Hits = slices.Clone(ev.Hits)
 		p.Risk = &risk
 	case AttemptStarted:
 		p.Attempts = append(slices.Clone(p.Attempts), Attempt{ID: ev.AttemptID, Bank: ev.Bank, Status: AttemptStatusStarted})

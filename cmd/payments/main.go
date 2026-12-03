@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/Gandalff2k/PayFlow/internal/contracts"
@@ -12,6 +13,8 @@ import (
 	"github.com/Gandalff2k/PayFlow/internal/payments/bank"
 	"github.com/Gandalff2k/PayFlow/internal/payments/disputes"
 	"github.com/Gandalff2k/PayFlow/internal/payments/domain"
+	"github.com/Gandalff2k/PayFlow/internal/payments/erasures"
+	"github.com/Gandalff2k/PayFlow/internal/payments/eventstore"
 	"github.com/Gandalff2k/PayFlow/internal/payments/httpapi"
 	"github.com/Gandalff2k/PayFlow/internal/payments/renewals"
 	"github.com/Gandalff2k/PayFlow/internal/payments/risk"
@@ -21,6 +24,7 @@ import (
 	"github.com/Gandalff2k/PayFlow/internal/platform/db"
 	"github.com/Gandalff2k/PayFlow/internal/platform/httpx"
 	"github.com/Gandalff2k/PayFlow/internal/platform/kafka"
+	"github.com/Gandalff2k/PayFlow/internal/platform/keyring"
 	"github.com/Gandalff2k/PayFlow/internal/platform/outbox"
 	"github.com/Gandalff2k/PayFlow/migrations"
 )
@@ -28,6 +32,14 @@ import (
 const renewalBackoff = 500 * time.Millisecond
 
 func main() {
+	if len(os.Args) > 1 {
+		if cmd, ok := commands[os.Args[1]]; ok {
+			if err := cmd(context.Background(), os.Args[2:]); err != nil {
+				os.Exit(1) // already logged
+			}
+			return
+		}
+	}
 	platform.Main(platform.Options{Name: "payments", Init: initPayments}, migrations.Payments())
 }
 
@@ -48,6 +60,8 @@ type settings struct {
 	acsURL                    string
 	acsTimeout                time.Duration
 	authSweep                 app.AuthSweepConfig
+	customers                 *app.Customers
+	snapshotEvery             int
 }
 
 func loadSettings() (settings, error) {
@@ -114,6 +128,10 @@ func loadSettings() (settings, error) {
 	s.authSweep.MaxTries = 5
 	s.vaultTimeout, err = config.Duration("VAULT_TIMEOUT", 200*time.Millisecond)
 	collect(err)
+	s.customers, err = customersFromEnv()
+	collect(err)
+	s.snapshotEvery, err = config.Int("PAYMENTS_SNAPSHOT_EVERY", 0)
+	collect(err)
 	if len(errs) > 0 {
 		return s, fmt.Errorf("config: %w", errors.Join(errs...))
 	}
@@ -126,6 +144,24 @@ func loadSettings() (settings, error) {
 		return s, errors.New("config: INQUIRY_SCHEDULE needs at least one delay")
 	}
 	return s, nil
+}
+
+func customersFromEnv() (*app.Customers, error) {
+	keys, err1 := config.Required("PII_KEYS")
+	active, err2 := config.Required("PII_ACTIVE_KEY")
+	subject, err3 := config.Required("PII_SUBJECT_KEY")
+	if err := errors.Join(err1, err2, err3); err != nil {
+		return nil, err
+	}
+	master, err := keyring.Parse(keys, active)
+	if err != nil {
+		return nil, fmt.Errorf("PII_KEYS: %w", err)
+	}
+	subjectKey, err := keyring.DecodeKey(subject)
+	if err != nil {
+		return nil, fmt.Errorf("PII_SUBJECT_KEY: %w", err)
+	}
+	return app.NewCustomers(master, subjectKey), nil
 }
 
 // authenticator is nil without ACS_URL: a payment asked to authenticate is then declined
@@ -159,6 +195,7 @@ func initPayments(ctx context.Context, env platform.Env) (platform.Components, e
 		return platform.Components{}, err
 	}
 	banks := map[string]app.Bank{}
+	env.Registry.MustRegister(eventstore.Upcasts)
 	for name, c := range bank.NewClients(cfg.banks, cfg.bankTimeout, env.Registry) {
 		banks[name] = c
 	}
@@ -174,6 +211,8 @@ func initPayments(ctx context.Context, env platform.Env) (platform.Components, e
 		NoFailover:       config.Set("FAILOVER_DISABLED_MERCHANTS"),
 		ACS:              authenticator(cfg.acsURL, cfg.acsTimeout),
 		ACSTimeout:       cfg.acsTimeout,
+		Customers:        cfg.customers,
+		SnapshotEvery:    cfg.snapshotEvery,
 	}, env.Log, env.Registry)
 	recovery := svc.NewRecovery(cfg.recovery, env.Log, env.Registry)
 	authSweep := svc.NewAuthSweep(cfg.authSweep, env.Log, env.Registry)
@@ -212,12 +251,28 @@ func initPayments(ctx context.Context, env platform.Env) (platform.Components, e
 		return platform.Components{}, err
 	}
 
+	erasureConsumer, err := kafka.NewConsumer(kafka.ConsumerConfig{
+		Brokers:        cfg.kafkaBrokers,
+		Group:          erasures.Name,
+		Topics:         map[string]string{contracts.TopicCustomersEvents: contracts.TopicCustomersEvents + ".dlq." + erasures.Name},
+		MaxAttempts:    5,
+		BaseBackoff:    200 * time.Millisecond,
+		HandlerTimeout: 10 * time.Second,
+	}, erasures.Handler{Payments: svc}.Handle, env.Log, env.Registry)
+	if err != nil {
+		_ = antifraud.Close()
+		producer.Close()
+		pool.Close()
+		return platform.Components{}, err
+	}
+
 	return platform.Components{
 		Checks: []httpx.Check{db.Check(pool)},
 		Workers: []platform.Worker{
 			{Name: "outbox-relay", Run: relay.Run},
 			{Name: "renewals-consumer", Run: renewalConsumer.Run},
 			{Name: "disputes-consumer", Run: disputeConsumer.Run},
+			{Name: "erasures-consumer", Run: erasureConsumer.Run},
 			{Name: "bank-recovery", Run: recovery.Run},
 			{Name: "auth-sweep", Run: authSweep.Run},
 		},

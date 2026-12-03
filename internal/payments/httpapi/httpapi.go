@@ -50,6 +50,8 @@ func (h *Handler) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/payments/{id}", h.getPayment)
 	mux.HandleFunc("POST /v1/payments/{id}/confirm", h.confirm)
 	mux.HandleFunc("GET /v1/payments", h.listPayments)
+	mux.HandleFunc("POST /v1/customers/erasures", h.createErasure)
+	mux.HandleFunc("GET /v1/customers/erasures/{id}", h.getErasure)
 	// Not merchant-scoped: for services inside the platform (disputes finds a chargeback's
 	// merchant here). The edge must not expose /internal/.
 	mux.HandleFunc("GET /internal/v1/payments/{id}", h.getPaymentInternal)
@@ -202,6 +204,47 @@ func (h *Handler) getPayment(w http.ResponseWriter, r *http.Request) {
 	h.writeJSON(w, endpoint, payment)
 }
 
+func (h *Handler) createErasure(w http.ResponseWriter, r *http.Request) {
+	const endpoint = "create_erasure"
+	merchantID := r.Header.Get("X-Merchant-Id")
+	fields := map[string]string{}
+	if !merchantIDPattern.MatchString(merchantID) {
+		fields["X-Merchant-Id"] = "required"
+	}
+	var body app.ErasureRequest
+	decodeBody(r, &body, fields)
+	if len(fields) > 0 {
+		h.write(w, endpoint, invalid(fields))
+		return
+	}
+	resp, err := h.svc.Erase(r.Context(), merchantID, body)
+	if err != nil {
+		h.fail(w, r, endpoint, err)
+		return
+	}
+	h.write(w, endpoint, resp)
+}
+
+func (h *Handler) getErasure(w http.ResponseWriter, r *http.Request) {
+	const endpoint = "get_erasure"
+	merchantID := r.Header.Get("X-Merchant-Id")
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil || !merchantIDPattern.MatchString(merchantID) {
+		h.write(w, endpoint, app.ErrorResponse(http.StatusNotFound, "erasure_not_found", "erasure not found", nil))
+		return
+	}
+	erasure, found, err := h.svc.GetErasure(r.Context(), merchantID, id)
+	if err != nil {
+		h.fail(w, r, endpoint, err)
+		return
+	}
+	if !found {
+		h.write(w, endpoint, app.ErrorResponse(http.StatusNotFound, "erasure_not_found", "erasure not found", nil))
+		return
+	}
+	h.writeJSON(w, endpoint, erasure)
+}
+
 func (h *Handler) getPaymentInternal(w http.ResponseWriter, r *http.Request) {
 	const endpoint = "get_payment_internal"
 	id, err := uuid.Parse(r.PathValue("id"))
@@ -248,7 +291,7 @@ func (h *Handler) listPayments(w http.ResponseWriter, r *http.Request) {
 		h.write(w, endpoint, invalid(fields))
 		return
 	}
-	payments, err := h.svc.List(r.Context(), merchantID, before, limit)
+	payments, err := h.svc.List(r.Context(), merchantID, r.URL.Query().Get("bank"), before, limit)
 	if err != nil {
 		h.fail(w, r, endpoint, err)
 		return

@@ -94,8 +94,9 @@
   </section>
 
   <section id="tab-list" class="card hidden">
+    <label>Bank</label><select id="list-bank"><option value="">any</option><option>bank_a</option><option>bank_b</option><option>bank_c</option></select>
     <div class="table-wrap"><table>
-      <thead><tr><th>Created</th><th>Status</th><th>Amount</th><th>Fee</th><th>Refunded</th><th>Id</th></tr></thead>
+      <thead><tr><th>Created</th><th>Status</th><th>Amount</th><th>Fee</th><th>Refunded</th><th>Bank</th><th>Score</th><th>3DS</th><th>Id</th></tr></thead>
       <tbody id="payments"></tbody>
     </table></div>
   </section>
@@ -416,16 +417,20 @@ $("replay").onclick = async () => {
 };
 
 async function loadList() {
-  const res = await api("/api/payments/v1/payments?limit=50");
+  const bank = $("list-bank").value;
+  const res = await api("/api/payments/v1/payments?limit=50" + (bank ? "&bank=" + encodeURIComponent(bank) : ""));
   if (res.status !== 200) return;
   $("payments").innerHTML = res.body.payments.map((p) => `
     <tr class="click" data-id="${esc(p.id)}">
       <td>${esc(new Date(p.created_at).toLocaleTimeString())}</td>
       <td class="s-${esc(p.status)}">${esc(p.status)}</td>
       <td>${esc(fmt(p.amount))}</td><td>${esc(fmt(p.fee))}</td><td>${esc(fmt(p.refunded))}</td>
+      <td>${esc(p.bank || "")}</td><td>${p.risk_score == null ? "" : esc(p.risk_score)}</td><td>${esc(p.three_ds_result || "")}</td>
       <td class="mono">${esc(p.id)}</td></tr>`).join("");
   for (const tr of document.querySelectorAll("#payments tr")) tr.onclick = () => { current = tr.dataset.id; show("detail"); loadDetail(current); };
 }
+
+$("list-bank").onchange = loadList;
 
 async function loadDetail(id) {
   if (!id) return;
@@ -437,8 +442,11 @@ async function loadDetail(id) {
     <p class="mono">${esc(p.id)}</p>
     <p>Fee ${esc(fmt(p.fee))} · Refunded ${esc(fmt(p.refunded))}${p.decline ? " · Decline " + esc(p.decline.category + "/" + p.decline.code) : ""}</p>
     <p>Card: ${p.card ? esc(p.card.brand + " ••••" + p.card.last4) : "—"}</p>
+    <p>Customer: ${p.customer ? (p.customer.erased ? "erased" : esc([p.customer.email, p.customer.ip, p.customer.device_id].filter(Boolean).join(" · "))) : "—"}
+      ${p.customer && !p.customer.erased ? `<button id="erase" class="primary" style="background:var(--bad)">Erase this customer</button>` : ""}</p>
+    <pre id="erase-result" class="hidden"></pre>
     <p>3DS: ${p.three_ds ? esc(p.three_ds.reason + " · " + (p.three_ds.result || "waiting for the customer")) : "—"}</p>
-    <p>Risk: ${p.risk ? esc(p.risk.decision + " · score " + (p.risk.score || 0) + (p.risk.rules ? " (" + p.risk.rules.join(", ") + ")" : "") + (p.risk.unavailable ? " — antifraud did not answer, merchant policy applied" : "")) : "—"}</p>
+    <p>Risk: ${p.risk ? esc(p.risk.decision + " · score " + (p.risk.score || 0) + (p.risk.hits ? " (" + p.risk.hits.map(h => h.rule + " v" + (h.version || "?")).join(", ") + ")" : "") + (p.risk.ruleset_version ? " · ruleset " + p.risk.ruleset_version : "") + (p.risk.unavailable ? " — antifraud did not answer, merchant policy applied" : "")) : "—"}</p>
     <table><tr><th>Attempt</th><th>Bank</th><th>Status</th><th>Decline</th><th>Inquiries</th></tr>${p.attempts.map((a) =>
       `<tr><td class="mono">${esc(a.id)}</td><td>${esc(a.bank)}</td><td class="s-${a.status === "approved" ? "captured" : a.status === "declined" || a.status === "reversed" ? "declined" : "pending"}">${esc(a.status)}</td>
       <td>${a.decline ? esc(a.decline.category + "/" + a.decline.code) : ""}</td><td>${esc(a.inquiries)}</td></tr>`).join("")}</table>
@@ -446,6 +454,13 @@ async function loadDetail(id) {
       `<tr><td class="mono">${esc(r.id)}</td><td class="s-${esc(r.status)}">${esc(r.status)}</td><td>${esc(fmt(r.amount))}</td></tr>`).join("") + "</table>" : ""}
     ${p.disputes ? "<table><tr><th>Dispute</th><th>Status</th><th>Amount</th></tr>" + p.disputes.map((d) =>
       `<tr><td class="mono">${esc(d.id)}</td><td class="s-${d.status === "won" ? "captured" : d.status === "lost" ? "declined" : "pending"}">${esc(d.status)}</td><td>${esc(fmt(d.amount))}</td></tr>`).join("") + "</table>" : ""}`;
+  if ($("erase")) $("erase").onclick = async () => {
+    const res = await api("/api/payments/v1/customers/erasures", { method: "POST", body: JSON.stringify({ payment_id: id }) });
+    $("erase-result").classList.remove("hidden");
+    $("erase-result").textContent = res.status + "\n" + JSON.stringify(res.body, null, 2) +
+      "\nEvery payment of this customer now shows it as erased; antifraud reports back through customer.erasure_applied.";
+    setTimeout(() => loadDetail(id), 1500);
+  };
   $("threeds").classList.toggle("hidden", !p.next_action);
   currentChallenge = p.next_action ? p.next_action.challenge_id : null;
   $("timeline").innerHTML = p.timeline.map((e) => `

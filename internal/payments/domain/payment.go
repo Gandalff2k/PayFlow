@@ -107,6 +107,16 @@ type Customer struct {
 	Email    string `json:"email,omitempty"`
 	IP       string `json:"ip,omitempty"`
 	DeviceID string `json:"device_id,omitempty"`
+	// Erased: the customer's key was deleted, so the fields can no longer be read.
+	Erased bool `json:"erased,omitempty"`
+}
+
+// SealedCustomer is the customer encrypted with its subject's key (stage 10). Deleting the key
+// erases the customer from every event that holds it.
+type SealedCustomer struct {
+	KeyID      uuid.UUID `json:"key_id"`
+	Nonce      []byte    `json:"nonce"`
+	Ciphertext []byte    `json:"ciphertext"`
 }
 
 type RiskDecision string
@@ -121,10 +131,27 @@ const (
 // (Unavailable).
 type Risk struct {
 	Decision RiskDecision `json:"decision"`
-	Rules    []string     `json:"rules,omitempty"`
+	Hits     []RuleHit    `json:"hits,omitempty"`
+	// RulesetVersion is antifraud's ruleset the decision was made with; 0 when unknown (events
+	// recorded before stage 10).
+	RulesetVersion int64 `json:"ruleset_version,omitempty"`
 	// Score is antifraud's, 0..100 (stage 9); absent before.
 	Score       int  `json:"score,omitempty"`
 	Unavailable bool `json:"unavailable,omitempty"`
+}
+
+// RuleHit is an active antifraud rule version that fired; Version 0 when unknown.
+type RuleHit struct {
+	Rule    string `json:"rule"`
+	Version int    `json:"version"`
+}
+
+func (r Risk) RuleNames() []string {
+	out := make([]string, len(r.Hits))
+	for i, h := range r.Hits {
+		out[i] = h.Rule
+	}
+	return out
 }
 
 type Decline struct {
@@ -186,8 +213,10 @@ type Payment struct {
 	// Card is zero for payments created before vault and for tokens vault did not resolve.
 	Card        CardSummary
 	Description string
-	Customer    Customer
-	Initiator   Initiator
+	// Customer is empty while CustomerSealed is set: only a read for the merchant opens it.
+	Customer       Customer
+	CustomerSealed *SealedCustomer
+	Initiator      Initiator
 	// SubscriptionID and RenewalID are set for renewals; uuid.Nil otherwise.
 	SubscriptionID uuid.UUID
 	RenewalID      uuid.UUID

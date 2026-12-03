@@ -19,6 +19,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
+	"github.com/Gandalff2k/PayFlow/internal/platform/keyring"
 	"github.com/Gandalff2k/PayFlow/internal/platform/testinfra"
 	"github.com/Gandalff2k/PayFlow/internal/vault"
 	"github.com/Gandalff2k/PayFlow/migrations"
@@ -43,7 +44,7 @@ func start(t *testing.T) (*httptest.Server, *pgxpool.Pool) {
 	t.Helper()
 	_, pool := pg.NewDatabase(t, migrations.Vault())
 	key := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))
-	keys, err := vault.ParseKeyring("k1:"+key, "k1")
+	keys, err := keyring.Parse("k1:"+key, "k1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,7 +171,7 @@ func TestTableHoldsNoPAN(t *testing.T) {
 func TestUndecryptableCardIsACountedError(t *testing.T) {
 	srv, pool := start(t)
 	info := tokenize(t, srv)
-	other, err := vault.ParseKeyring("k2:"+base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{8}, 32)), "k2")
+	other, err := keyring.Parse("k2:"+base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{8}, 32)), "k2")
 	if err != nil {
 		t.Fatal(err)
 	}

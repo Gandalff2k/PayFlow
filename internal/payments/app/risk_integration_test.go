@@ -27,14 +27,14 @@ func TestFraudDeclineNeverReachesABank(t *testing.T) {
 	var seen app.RiskRequest
 	decline := riskFunc(func(_ context.Context, req app.RiskRequest) (domain.Risk, error) {
 		seen = req
-		return domain.Risk{Decision: domain.RiskDecline, Rules: []string{"device_card_velocity"}}, nil
+		return domain.Risk{Decision: domain.RiskDecline, Hits: []domain.RuleHit{{Rule: "device_card_velocity", Version: 1}}}, nil
 	})
 	svc := e.serviceWith(e.banks, decline, app.Config{IdempotencyLease: 5 * time.Second})
 
 	resp, p := chargeOK(t, svc, customerCharge("fraud", "tok_ok_fraud", "dev_1"))
 	if resp.Status != http.StatusCreated || p.Status != domain.StatusDeclined || len(p.Attempts) != 0 ||
 		p.Decline.Code != domain.CodeFraudSuspected || p.Decline.Category != domain.DeclineHard ||
-		p.Risk == nil || p.Risk.Rules[0] != "device_card_velocity" {
+		p.Risk == nil || len(p.Risk.Hits) == 0 || p.Risk.Hits[0].Rule != "device_card_velocity" {
 		t.Fatalf("fraud decline: %d %s", resp.Status, resp.Body)
 	}
 	if seen.PaymentID != p.ID || seen.Customer.DeviceID != "dev_1" || seen.CardToken != "tok_ok_fraud" {

@@ -198,7 +198,7 @@ func (r *Recovery) reverse(ctx context.Context, b Bank, c check) error {
 }
 
 func (r *Recovery) resend(ctx context.Context, c check) error {
-	snap, err := loadSnapshot(ctx, r.svc.pool, c.paymentID)
+	snap, err := r.svc.load(ctx, r.svc.pool, c.paymentID)
 	if err != nil {
 		return err
 	}

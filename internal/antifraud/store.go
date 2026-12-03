@@ -64,7 +64,7 @@ type Record struct {
 	// ShadowDecision is what the decision would have been with the shadow versions in use.
 	ShadowDecision Decision `json:"shadow_decision,omitempty"`
 	RulesetVersion int64    `json:"ruleset_version,omitempty"`
-	// Hits lists every rule version that fired, active and shadow; only on a new check.
+	// Hits lists every rule version that fired, active and shadow.
 	Hits []Hit `json:"-"`
 }
 
@@ -104,6 +104,13 @@ func (s *Store) Decision(ctx context.Context, paymentID uuid.UUID) (Record, bool
 	if err != nil {
 		return Record{}, false, fmt.Errorf("load decision %s: %w", paymentID, err)
 	}
+	rows, err := s.pool.Query(ctx, `SELECT rule_id, version, mode FROM rule_hits WHERE payment_id = $1 ORDER BY rule_id`, paymentID)
+	if err != nil {
+		return Record{}, false, fmt.Errorf("load hits %s: %w", paymentID, err)
+	}
+	if r.Hits, err = pgx.CollectRows(rows, pgx.RowToStructByPos[Hit]); err != nil {
+		return Record{}, false, fmt.Errorf("load hits %s: %w", paymentID, err)
+	}
 	return r, true, nil
 }
 
@@ -131,6 +138,7 @@ func (s *Store) SaveDecision(ctx context.Context, r Record) (Record, bool, error
 			return fmt.Errorf("save decision %s: %w", r.PaymentID, err)
 		}
 		found = true
+		saved.Hits = r.Hits
 		for _, h := range r.Hits {
 			if _, err = tx.Exec(ctx, `INSERT INTO rule_hits (payment_id, rule_id, version, mode) VALUES ($1, $2, $3, $4)`,
 				r.PaymentID, h.RuleID, h.Version, h.Mode); err != nil {

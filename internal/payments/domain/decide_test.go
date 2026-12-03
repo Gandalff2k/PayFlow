@@ -191,7 +191,7 @@ func TestRiskDecisionsAtCreate(t *testing.T) {
 			CardToken: "tok_ok", Bank: "bank_a", Customer: Customer{DeviceID: "dev_1"}, Risk: risk,
 		})
 	}
-	fraud := create(Risk{Decision: RiskDecline, Rules: []string{"device_card_velocity"}})
+	fraud := create(Risk{Decision: RiskDecline, Hits: []RuleHit{{Rule: "device_card_velocity", Version: 1}}})
 	if fraud.Status != StatusDeclined || len(fraud.Attempts) != 0 || fraud.Decline.Code != CodeFraudSuspected ||
 		fraud.Decline.Category != DeclineHard || fraud.Decline.Bank != "" || fraud.Customer.DeviceID != "dev_1" {
 		t.Fatalf("fraud decline: %+v", fraud)
@@ -318,7 +318,7 @@ func TestEncodeDecodeRoundTrip(t *testing.T) {
 		AttemptDeclined{AttemptID: uuid.New(), Decline: Decline{Category: DeclineSoft, Code: "do_not_honor", Bank: "bank_a"}},
 		RefundCompleted{RefundID: uuid.New(), Amount: money.New(5, money.JPY), BankRef: "x"},
 		InquiryInconclusive{AttemptID: uuid.New(), Number: 2, Result: "pending"},
-		RiskAssessed{Risk: Risk{Decision: RiskDecline, Rules: []string{"blocklist"}}},
+		RiskAssessed{Risk: Risk{Decision: RiskDecline, Hits: []RuleHit{{Rule: "blocklist", Version: 1}}}},
 		PaymentCreated{PaymentID: uuid.New(), MerchantID: "m", Amount: money.New(1, money.USD), CardToken: "t",
 			Card: CardSummary{Last4: "4242", Brand: "visa"}, Customer: Customer{Email: "a@b.c", IP: "1.2.3.4", DeviceID: "d"}},
 		ReversalStarted{AttemptID: uuid.New()},
@@ -331,7 +331,7 @@ func TestEncodeDecodeRoundTrip(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := Decode(typ, payload)
+		got, _, err := Decode(typ, SchemaVersion(typ), payload)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -339,7 +339,7 @@ func TestEncodeDecodeRoundTrip(t *testing.T) {
 			t.Fatalf("round trip %s: got %#v, want %#v", typ, got, e)
 		}
 	}
-	if _, err := Decode("Nope", []byte(`{}`)); err == nil {
+	if _, _, err := Decode("Nope", 1, []byte(`{}`)); err == nil {
 		t.Fatal("unknown type must fail")
 	}
 }
@@ -376,7 +376,7 @@ func TestInvariantsProperty(t *testing.T) {
 			{Decision: RiskApprove},
 			{Decision: RiskChallenge},
 			{Decision: RiskApprove, Unavailable: true},
-			{Decision: RiskDecline, Rules: []string{"device_card_velocity"}},
+			{Decision: RiskDecline, Hits: []RuleHit{{Rule: "device_card_velocity", Version: 1}}},
 			{Decision: RiskDecline, Unavailable: true},
 		}).Draw(t, "risk")
 		cardDecline := rapid.SampledFrom([]string{"", "", CodeCardNotFound, CodeVaultUnavailable}).Draw(t, "card_decline")
@@ -547,7 +547,7 @@ func TestStage1StreamsRebuild(t *testing.T) {
 		t.Helper()
 		var events []Event
 		for _, e := range stream {
-			ev, err := Decode(e[0], []byte(e[1]))
+			ev, _, err := Decode(e[0], 1, []byte(e[1]))
 			if err != nil {
 				t.Fatal(err)
 			}

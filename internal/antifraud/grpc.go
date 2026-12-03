@@ -53,5 +53,11 @@ func (g *GRPCServer) Check(ctx context.Context, in *antifraudv1.CheckRequest) (*
 	case Challenge:
 		decision = antifraudv1.Decision_DECISION_CHALLENGE
 	}
-	return &antifraudv1.CheckResponse{Decision: decision, Rules: r.Rules, Score: int32(r.Score)}, nil //nolint:gosec // 0..100
+	resp := &antifraudv1.CheckResponse{Decision: decision, Rules: r.Rules, Score: int32(r.Score), RulesetVersion: r.RulesetVersion} //nolint:gosec // 0..100
+	for _, h := range r.Hits {
+		if h.Mode == ModeActive {
+			resp.Hits = append(resp.Hits, &antifraudv1.RuleHit{RuleId: h.RuleID, Version: int32(h.Version)}) //nolint:gosec // versions are small
+		}
+	}
+	return resp, nil
 }

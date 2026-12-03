@@ -64,12 +64,12 @@ const (
 
 var bankNames = []string{"bank_a", "bank_b", "bank_c"}
 
-func setup(t *testing.T, latency time.Duration) env {
+func setup(t testing.TB, latency time.Duration) env {
 	t.Helper()
 	return setupSim(t, banksim.Config{Banks: bankNames, Latency: latency, SlowDelay: slowDelay})
 }
 
-func setupSim(t *testing.T, sim banksim.Config) env {
+func setupSim(t testing.TB, sim banksim.Config) env {
 	t.Helper()
 	_, pool := pg.NewDatabase(t, migrations.Payments())
 	mux := http.NewServeMux()
@@ -351,7 +351,7 @@ func TestChargeOutcomesAndReplay(t *testing.T) {
 	if _, found, _ := svc.Get(ctx, "someone_else", p.ID); found {
 		t.Fatal("another merchant can read the payment")
 	}
-	list, err := svc.List(ctx, "m_test", nil, 10)
+	list, err := svc.List(ctx, "m_test", "", nil, 10)
 	if err != nil || len(list) != 3 || list[0].ID != s.ID {
 		t.Fatalf("list newest first: %+v %v", list, err)
 	}

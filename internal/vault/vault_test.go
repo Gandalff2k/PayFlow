@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Gandalff2k/PayFlow/internal/platform/keyring"
 )
 
 func testKey(b byte) string { return base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{b}, 32)) }
@@ -50,7 +52,7 @@ func TestBrand(t *testing.T) {
 }
 
 func TestKeyring(t *testing.T) {
-	old, err := ParseKeyring("k1:"+testKey(1), "k1")
+	old, err := keyring.Parse("k1:"+testKey(1), "k1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +64,7 @@ func TestKeyring(t *testing.T) {
 		t.Fatal("ciphertext contains the plaintext")
 	}
 
-	rotated, err := ParseKeyring("k1:"+testKey(1)+",k2:"+testKey(2), "k2")
+	rotated, err := keyring.Parse("k1:"+testKey(1)+",k2:"+testKey(2), "k2")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +86,7 @@ func TestKeyringConfig(t *testing.T) {
 		"not base64":     {"k1:***", "k1"},
 		"no id":          {testKey(1), "k1"},
 	} {
-		if _, err := ParseKeyring(tc[0], tc[1]); err == nil {
+		if _, err := keyring.Parse(tc[0], tc[1]); err == nil {
 			t.Errorf("%s: no error", name)
 		}
 	}

@@ -58,7 +58,7 @@ func (s *Service) newChallenge(ctx context.Context, c card.Card, amount money.Am
 // ACS, never taken from the caller. A payment that already moved on is returned as it is.
 func (s *Service) Confirm(ctx context.Context, merchantID string, id uuid.UUID) (Response, error) {
 	logging.SetCorrelationID(ctx, id.String())
-	snap, err := loadSnapshot(ctx, s.pool, id)
+	snap, err := s.load(ctx, s.pool, id)
 	if err != nil {
 		return Response{}, err
 	}
@@ -125,27 +125,18 @@ func (s *Service) settleAuthentication(ctx context.Context, snap snapshot, acsSt
 		return txErr
 	})
 	if errors.Is(err, domain.ErrInvalidTransition) || errors.Is(err, eventstore.ErrVersionConflict) {
-		current, loadErr := loadSnapshot(ctx, s.pool, p.ID)
+		current, loadErr := s.load(ctx, s.pool, p.ID)
 		return renderCharge(current), loadErr
 	}
 	if err != nil {
 		return Response{}, err
 	}
 	s.threeDS.WithLabelValues(p.Authentication.Reason, result).Inc()
-	s.threeDSDuration.Observe(next.chargeStart.Sub(authStartedAt(next)).Seconds())
+	s.threeDSDuration.Observe(next.chargeStart.Sub(next.authStartedAt).Seconds())
 	if result != domain.AuthAuthenticated {
 		return renderCharge(next), nil
 	}
 	return s.continueCharge(ctx, p.MerchantID, "", next, nil)
-}
-
-func authStartedAt(s snapshot) time.Time {
-	for _, r := range s.records {
-		if _, ok := r.Event.(domain.AuthenticationRequired); ok {
-			return r.RecordedAt
-		}
-	}
-	return s.createdAt
 }
 
 type AuthSweepConfig struct {
@@ -240,7 +231,7 @@ func (a *AuthSweep) claim(ctx context.Context) ([]authCheck, error) {
 func (a *AuthSweep) work(ctx context.Context, c authCheck) {
 	id := c.PaymentID
 	ctx = logging.WithCorrelationID(ctx, id.String())
-	snap, err := loadSnapshot(ctx, a.svc.pool, id)
+	snap, err := a.svc.load(ctx, a.svc.pool, id)
 	if err != nil {
 		a.log.WarnContext(ctx, "auth sweep: load payment", slog.Any("error", err))
 		return

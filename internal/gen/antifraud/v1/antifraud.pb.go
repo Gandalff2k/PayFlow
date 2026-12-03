@@ -340,9 +340,12 @@ type CheckResponse struct {
 	// Ids of the active rules that fired.
 	Rules []string `protobuf:"bytes,2,rep,name=rules,proto3" json:"rules,omitempty"`
 	// Sum of the weights of the score rules that fired, 0..100 (stage 9).
-	Score         int32 `protobuf:"varint,3,opt,name=score,proto3" json:"score,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Score int32 `protobuf:"varint,3,opt,name=score,proto3" json:"score,omitempty"`
+	// The active rule versions that fired, on every decision (stage 10); rules holds their ids.
+	Hits           []*RuleHit `protobuf:"bytes,4,rep,name=hits,proto3" json:"hits,omitempty"`
+	RulesetVersion int64      `protobuf:"varint,5,opt,name=ruleset_version,json=rulesetVersion,proto3" json:"ruleset_version,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *CheckResponse) Reset() {
@@ -396,6 +399,72 @@ func (x *CheckResponse) GetScore() int32 {
 	return 0
 }
 
+func (x *CheckResponse) GetHits() []*RuleHit {
+	if x != nil {
+		return x.Hits
+	}
+	return nil
+}
+
+func (x *CheckResponse) GetRulesetVersion() int64 {
+	if x != nil {
+		return x.RulesetVersion
+	}
+	return 0
+}
+
+type RuleHit struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RuleId        string                 `protobuf:"bytes,1,opt,name=rule_id,json=ruleId,proto3" json:"rule_id,omitempty"`
+	Version       int32                  `protobuf:"varint,2,opt,name=version,proto3" json:"version,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RuleHit) Reset() {
+	*x = RuleHit{}
+	mi := &file_antifraud_v1_antifraud_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RuleHit) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RuleHit) ProtoMessage() {}
+
+func (x *RuleHit) ProtoReflect() protoreflect.Message {
+	mi := &file_antifraud_v1_antifraud_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RuleHit.ProtoReflect.Descriptor instead.
+func (*RuleHit) Descriptor() ([]byte, []int) {
+	return file_antifraud_v1_antifraud_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *RuleHit) GetRuleId() string {
+	if x != nil {
+		return x.RuleId
+	}
+	return ""
+}
+
+func (x *RuleHit) GetVersion() int32 {
+	if x != nil {
+		return x.Version
+	}
+	return 0
+}
+
 var File_antifraud_v1_antifraud_proto protoreflect.FileDescriptor
 
 const file_antifraud_v1_antifraud_proto_rawDesc = "" +
@@ -418,11 +487,16 @@ const file_antifraud_v1_antifraud_proto_rawDesc = "" +
 	"\bCustomer\x12\x14\n" +
 	"\x05email\x18\x01 \x01(\tR\x05email\x12\x0e\n" +
 	"\x02ip\x18\x02 \x01(\tR\x02ip\x12\x1b\n" +
-	"\tdevice_id\x18\x03 \x01(\tR\bdeviceId\"o\n" +
+	"\tdevice_id\x18\x03 \x01(\tR\bdeviceId\"\xc3\x01\n" +
 	"\rCheckResponse\x122\n" +
 	"\bdecision\x18\x01 \x01(\x0e2\x16.antifraud.v1.DecisionR\bdecision\x12\x14\n" +
 	"\x05rules\x18\x02 \x03(\tR\x05rules\x12\x14\n" +
-	"\x05score\x18\x03 \x01(\x05R\x05score*V\n" +
+	"\x05score\x18\x03 \x01(\x05R\x05score\x12)\n" +
+	"\x04hits\x18\x04 \x03(\v2\x15.antifraud.v1.RuleHitR\x04hits\x12'\n" +
+	"\x0fruleset_version\x18\x05 \x01(\x03R\x0erulesetVersion\"<\n" +
+	"\aRuleHit\x12\x17\n" +
+	"\arule_id\x18\x01 \x01(\tR\x06ruleId\x12\x18\n" +
+	"\aversion\x18\x02 \x01(\x05R\aversion*V\n" +
 	"\tInitiator\x12\x19\n" +
 	"\x15INITIATOR_UNSPECIFIED\x10\x00\x12\x16\n" +
 	"\x12INITIATOR_CUSTOMER\x10\x01\x12\x16\n" +
@@ -449,7 +523,7 @@ func file_antifraud_v1_antifraud_proto_rawDescGZIP() []byte {
 }
 
 var file_antifraud_v1_antifraud_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_antifraud_v1_antifraud_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
+var file_antifraud_v1_antifraud_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
 var file_antifraud_v1_antifraud_proto_goTypes = []any{
 	(Initiator)(0),        // 0: antifraud.v1.Initiator
 	(Decision)(0),         // 1: antifraud.v1.Decision
@@ -457,19 +531,21 @@ var file_antifraud_v1_antifraud_proto_goTypes = []any{
 	(*Money)(nil),         // 3: antifraud.v1.Money
 	(*Customer)(nil),      // 4: antifraud.v1.Customer
 	(*CheckResponse)(nil), // 5: antifraud.v1.CheckResponse
+	(*RuleHit)(nil),       // 6: antifraud.v1.RuleHit
 }
 var file_antifraud_v1_antifraud_proto_depIdxs = []int32{
 	3, // 0: antifraud.v1.CheckRequest.amount:type_name -> antifraud.v1.Money
 	0, // 1: antifraud.v1.CheckRequest.initiator:type_name -> antifraud.v1.Initiator
 	4, // 2: antifraud.v1.CheckRequest.customer:type_name -> antifraud.v1.Customer
 	1, // 3: antifraud.v1.CheckResponse.decision:type_name -> antifraud.v1.Decision
-	2, // 4: antifraud.v1.AntifraudService.Check:input_type -> antifraud.v1.CheckRequest
-	5, // 5: antifraud.v1.AntifraudService.Check:output_type -> antifraud.v1.CheckResponse
-	5, // [5:6] is the sub-list for method output_type
-	4, // [4:5] is the sub-list for method input_type
-	4, // [4:4] is the sub-list for extension type_name
-	4, // [4:4] is the sub-list for extension extendee
-	0, // [0:4] is the sub-list for field type_name
+	6, // 4: antifraud.v1.CheckResponse.hits:type_name -> antifraud.v1.RuleHit
+	2, // 5: antifraud.v1.AntifraudService.Check:input_type -> antifraud.v1.CheckRequest
+	5, // 6: antifraud.v1.AntifraudService.Check:output_type -> antifraud.v1.CheckResponse
+	6, // [6:7] is the sub-list for method output_type
+	5, // [5:6] is the sub-list for method input_type
+	5, // [5:5] is the sub-list for extension type_name
+	5, // [5:5] is the sub-list for extension extendee
+	0, // [0:5] is the sub-list for field type_name
 }
 
 func init() { file_antifraud_v1_antifraud_proto_init() }
@@ -483,7 +559,7 @@ func file_antifraud_v1_antifraud_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_antifraud_v1_antifraud_proto_rawDesc), len(file_antifraud_v1_antifraud_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   4,
+			NumMessages:   5,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

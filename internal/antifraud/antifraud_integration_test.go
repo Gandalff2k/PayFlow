@@ -615,3 +615,62 @@ func TestRuleHitsPagesKeepDecisionsWithTheSameTime(t *testing.T) {
 		t.Fatalf("paged through %d of 5 decisions", len(seen))
 	}
 }
+
+func TestErasureForgetsTheCustomerButKeepsTheBlocklist(t *testing.T) {
+	f := start(t, defaultLimits)
+	ctx := t.Context()
+	erased, kept, blocked := uuid.New(), uuid.New(), uuid.New()
+	f.check(t, erased, "tok_e", &antifraudv1.Customer{Email: "gone@example.com", DeviceId: "dev_gone", Ip: "198.51.100.7"})
+	f.check(t, kept, "tok_k", &antifraudv1.Customer{Email: "stay@example.com", DeviceId: "dev_gone"})
+	f.check(t, blocked, "tok_b", &antifraudv1.Customer{Email: "fraud@example.com"})
+	if err := f.store.Block(ctx, antifraud.BlocklistEntry{Kind: "email", Value: "fraud@example.com"}); err != nil {
+		t.Fatal(err)
+	}
+
+	eraser := antifraud.NewEraser(f.store, f.rdb, prometheus.NewRegistry())
+	event := contracts.CustomerErased{ErasureID: uuid.New(), MerchantID: "m_test", PaymentIDs: []uuid.UUID{erased, blocked}}
+	for range 2 { // a redelivery applies again without failing
+		if err := eraser.Erase(ctx, event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r, _, err := f.store.Decision(ctx, erased)
+	if err != nil || r.Email != "" || r.DeviceID != "" || r.IP != "" || r.CardToken != "tok_e" || r.Decision != antifraud.Approve {
+		t.Fatalf("erased decision: %+v %v", r, err)
+	}
+	if r, _, _ = f.store.Decision(ctx, kept); r.Email != "stay@example.com" || r.DeviceID != "dev_gone" {
+		t.Fatalf("other customer's decision: %+v", r)
+	}
+	for _, key := range []string{"af:l:email:gone@example.com", "af:l:device:dev_gone", "af:v:ip:distinct_cards:198.51.100.7", "af:v:device:distinct_cards:dev_gone"} {
+		if n, err := f.rdb.Exists(ctx, key).Result(); err != nil || n != 0 {
+			t.Fatalf("%s still in redis: %d %v", key, n, err)
+		}
+	}
+	if is, err := f.rdb.SIsMember(ctx, "af:l:card:tok_k", "device:dev_gone").Result(); err != nil || is {
+		t.Fatalf("erased device still linked from another card: %v %v", is, err)
+	}
+	if entries, err := f.store.Blocklist(ctx); err != nil || len(entries) != 1 || entries[0].Value != "fraud@example.com" {
+		t.Fatalf("blocklist: %+v %v", entries, err)
+	}
+	var applied int
+	if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM outbox WHERE topic = $1 AND payload->>'type' = $2`,
+		contracts.TopicCustomersEvents, contracts.TypeCustomerErasureApplied).Scan(&applied); err != nil || applied != 2 {
+		t.Fatalf("erasure_applied events: %d %v", applied, err)
+	}
+}
+
+func TestCheckReturnsRuleVersions(t *testing.T) {
+	f := start(t, defaultLimits)
+	if err := f.store.Block(t.Context(), antifraud.BlocklistEntry{Kind: "card", Value: "tok_blocked"}); err != nil {
+		t.Fatal(err)
+	}
+	f.reload(t)
+	id := uuid.New()
+	first := f.check(t, id, "tok_blocked", nil)
+	again := f.check(t, id, "tok_blocked", nil)
+	for _, r := range []*antifraudv1.CheckResponse{first, again} {
+		if len(r.GetHits()) != 1 || r.GetHits()[0].GetRuleId() != antifraud.RuleBlocklist || r.GetHits()[0].GetVersion() < 1 || r.GetRulesetVersion() < 1 {
+			t.Fatalf("hits: %v", r)
+		}
+	}
+}

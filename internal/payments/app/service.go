@@ -53,6 +53,11 @@ type Config struct {
 	// is declined authentication_unavailable.
 	ACS        Authenticator
 	ACSTimeout time.Duration
+	// Customers seals customer data; nil gives keys that live as long as the process (tests).
+	Customers *Customers
+	// SnapshotEvery saves the payment's state each time its version crosses a multiple of it; 0
+	// turns snapshots off.
+	SnapshotEvery int
 }
 
 // A failover attempt shorter than this would mostly time out, and a timeout cannot fail over.
@@ -78,9 +83,17 @@ type Service struct {
 
 	threeDS         *prometheus.CounterVec
 	threeDSDuration prometheus.Histogram
+
+	erasures *prometheus.CounterVec
+
+	loadEvents   prometheus.Histogram
+	loadDuration *prometheus.HistogramVec
 }
 
 func NewService(pool *pgxpool.Pool, banks map[string]Bank, risk RiskChecker, cards card.Resolver, cfg Config, log *slog.Logger, reg prometheus.Registerer) *Service {
+	if cfg.Customers == nil {
+		cfg.Customers = ephemeralCustomers()
+	}
 	s := &Service{
 		pool: pool, banks: banks, risk: risk, cards: cards, log: log, idem: idempotency.Store{Lease: cfg.IdempotencyLease}, cfg: cfg, now: time.Now,
 		attempts: prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -111,7 +124,19 @@ func NewService(pool *pgxpool.Pool, banks map[string]Bank, risk RiskChecker, car
 		Name: "payments_3ds_duration_seconds", Help: "From requires_action to the challenge's result.",
 		Buckets: []float64{1, 2, 5, 10, 20, 30, 60, 120, 300, 600},
 	})
-	reg.MustRegister(s.attempts, s.failovers, s.riskChecks, s.riskDuration, s.vaultCalls, s.vaultDuration, s.threeDS, s.threeDSDuration)
+	s.erasures = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "payments_customer_erasures_total", Help: "Customer erasures by result.",
+	}, []string{"result"})
+	s.loadEvents = prometheus.NewHistogram(prometheus.HistogramOpts{
+		Name: "payments_stream_load_events", Help: "Events read per load of a payment for a write.",
+		Buckets: []float64{1, 2, 4, 6, 8, 10, 15, 20, 50, 100, 200},
+	})
+	s.loadDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name: "payments_stream_load_seconds", Help: "Load of a payment for a write, by whether a snapshot was used.",
+		Buckets: []float64{.0002, .0005, .001, .002, .005, .01, .025, .05},
+	}, []string{"snapshot"})
+	reg.MustRegister(s.attempts, s.failovers, s.riskChecks, s.riskDuration, s.vaultCalls, s.vaultDuration, s.threeDS,
+		s.threeDSDuration, s.erasures, s.loadEvents, s.loadDuration)
 	return s
 }
 
@@ -184,7 +209,7 @@ func (s *Service) Charge(ctx context.Context, req ChargeRequest) (Response, erro
 	}
 	snap := snapshot{}
 	if claim.Outcome == idempotency.TakenOver {
-		if snap, err = loadSnapshot(ctx, s.pool, claim.ResourceID); err != nil {
+		if snap, err = s.load(ctx, s.pool, claim.ResourceID); err != nil {
 			return Response{}, err
 		}
 	}
@@ -250,12 +275,15 @@ func (s *Service) createPayment(ctx context.Context, req ChargeRequest, paymentI
 		resp    Response
 	)
 	err = db.InTx(ctx, s.pool, func(tx pgx.Tx) error {
+		if txErr := s.sealCustomer(ctx, tx, events); txErr != nil {
+			return txErr
+		}
 		appended, txErr := eventstore.Append(ctx, tx, paymentID, 0, events, metadata(req.MerchantID, paymentID))
 		if txErr != nil {
 			return txErr
 		}
 		created = newSnapshot(appended)
-		if txErr = project(ctx, tx, created); txErr != nil {
+		if _, txErr = project(ctx, tx, created); txErr != nil {
 			return txErr
 		}
 		if txErr = s.syncChecks(ctx, tx, created.payment, appended); txErr != nil {
@@ -414,7 +442,7 @@ func (s *Service) Refund(ctx context.Context, req RefundRequest) (Response, erro
 		return *immediate, nil
 	}
 	if claim.Outcome == idempotency.TakenOver {
-		if started, err = loadSnapshot(ctx, s.pool, req.PaymentID); err != nil {
+		if started, err = s.load(ctx, s.pool, req.PaymentID); err != nil {
 			return Response{}, err
 		}
 	}
@@ -435,7 +463,7 @@ func (s *Service) startRefund(ctx context.Context, tx pgx.Tx, req RefundRequest,
 	if err != nil || out.claim.Outcome != idempotency.Acquired {
 		return out, err
 	}
-	current, err := loadSnapshot(ctx, tx, req.PaymentID)
+	current, err := s.load(ctx, tx, req.PaymentID)
 	if err != nil {
 		return out, err
 	}
@@ -460,8 +488,11 @@ func (s *Service) startRefund(ctx context.Context, tx pgx.Tx, req RefundRequest,
 	if err != nil {
 		return out, err
 	}
-	out.started = newSnapshot(append(current.records, appended...))
-	if err = project(ctx, tx, out.started); err != nil {
+	out.started = current.extend(appended)
+	if _, err = project(ctx, tx, out.started); err != nil {
+		return out, err
+	}
+	if err = s.saveSnapshot(ctx, tx, current, out.started); err != nil {
 		return out, err
 	}
 	return out, s.syncChecks(ctx, tx, out.started.payment, appended)
@@ -565,7 +596,7 @@ func (s *Service) applyCommand(ctx context.Context, tx pgx.Tx, paymentID uuid.UU
 	if _, err := tx.Exec(ctx, `SELECT 1 FROM bank_checks WHERE payment_id = $1 FOR UPDATE`, paymentID); err != nil {
 		return snapshot{}, fmt.Errorf("lock bank checks: %w", err)
 	}
-	current, err := loadSnapshot(ctx, tx, paymentID)
+	current, err := s.load(ctx, tx, paymentID)
 	if err != nil {
 		return snapshot{}, err
 	}
@@ -577,8 +608,11 @@ func (s *Service) applyCommand(ctx context.Context, tx pgx.Tx, paymentID uuid.UU
 	if err != nil {
 		return snapshot{}, err
 	}
-	next := newSnapshot(append(current.records, appended...))
-	if err = project(ctx, tx, next); err != nil {
+	next := current.extend(appended)
+	if _, err = project(ctx, tx, next); err != nil {
+		return snapshot{}, err
+	}
+	if err = s.saveSnapshot(ctx, tx, current, next); err != nil {
 		return snapshot{}, err
 	}
 	if err = s.syncChecks(ctx, tx, next.payment, appended); err != nil {
@@ -617,6 +651,26 @@ func (s *Service) complete(ctx context.Context, tx pgx.Tx, merchantID, key strin
 	return s.idem.Complete(ctx, tx, merchantID, key, resp.Status, resp.Body)
 }
 
+// sealCustomer replaces the plaintext customer of PaymentCreated by the sealed one, so the event
+// store never holds it in the clear.
+func (s *Service) sealCustomer(ctx context.Context, tx pgx.Tx, events []domain.Event) error {
+	for i, e := range events {
+		created, ok := e.(domain.PaymentCreated)
+		if !ok {
+			continue
+		}
+		sealed, err := s.cfg.Customers.seal(ctx, tx, created.MerchantID, created.PaymentID, created.Customer)
+		if err != nil {
+			return err
+		}
+		created.Customer, created.CustomerSealed = domain.Customer{}, sealed
+		events[i] = created
+	}
+	return nil
+}
+
+// Get is the only read that opens the customer: every other path, and every stored response,
+// works without it.
 func (s *Service) Get(ctx context.Context, merchantID string, id uuid.UUID) (PaymentJSON, bool, error) {
 	snap, err := loadSnapshot(ctx, s.pool, id)
 	if err != nil {
@@ -624,6 +678,9 @@ func (s *Service) Get(ctx context.Context, merchantID string, id uuid.UUID) (Pay
 	}
 	if !snap.payment.Exists() || snap.payment.MerchantID != merchantID {
 		return PaymentJSON{}, false, nil
+	}
+	if err = s.cfg.Customers.open(ctx, s.pool, &snap.payment); err != nil {
+		return PaymentJSON{}, false, err
 	}
 	out := snap.paymentJSON()
 	if out.Timeline, err = snap.timeline(); err != nil {
@@ -645,7 +702,7 @@ func (s *Service) GetInternal(ctx context.Context, id uuid.UUID) (PaymentJSON, b
 // reported as such, so the consumer can skip it.
 func (s *Service) RecordDispute(ctx context.Context, paymentID uuid.UUID, cmd domain.RecordDispute) error {
 	return db.InTx(ctx, s.pool, func(tx pgx.Tx) error {
-		current, err := loadSnapshot(ctx, tx, paymentID)
+		current, err := s.load(ctx, tx, paymentID)
 		if err != nil {
 			return err
 		}
@@ -659,8 +716,9 @@ func (s *Service) RecordDispute(ctx context.Context, paymentID uuid.UUID, cmd do
 
 var ErrUnknownPayment = errors.New("unknown payment")
 
-func (s *Service) List(ctx context.Context, merchantID string, before *uuid.UUID, limit int) ([]PaymentSummary, error) {
-	return listPayments(ctx, s.pool, merchantID, before, limit)
+// List pages a merchant's payments, newest first; bank "" means any bank.
+func (s *Service) List(ctx context.Context, merchantID, bank string, before *uuid.UUID, limit int) ([]PaymentSummary, error) {
+	return listPayments(ctx, s.pool, merchantID, bank, before, limit)
 }
 
 func settledByClaim(claim idempotency.Result) (Response, bool) {

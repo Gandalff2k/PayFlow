@@ -867,6 +867,46 @@ lines=$(curl -fsS 'http://localhost:18098/v1/files?bank=bank_load' | field files
 [[ "$lines" == 100000 ]] || { echo "large file has ${lines} lines" >&2; exit 1; }
 echo "ok: a 100 000-line file streamed in and matched in ${load_secs}s (settlement-1 RSS ${rss_before} → $(rss) MiB, either replica may have run it)"
 
+# Stage 10: customer data is sealed in the event store and erased by deleting its key. Nothing
+# of the customer is stored in payments in the clear; after the erasure antifraud forgets it too.
+erase_email="erase-$RANDOM@example.com"
+erase_ids=()
+# Its own IP and devices: stage 4 already used five cards on customer_pay's address.
+erase_pay() { # key card device
+  shop m_smoke -H "Idempotency-Key: $1" \
+    -d "{\"amount\":{\"minor\":500,\"currency\":\"USD\"},\"card_token\":\"$2\",\"customer\":{\"email\":\"${erase_email}\",\"device_id\":\"$3\",\"ip\":\"198.51.100.77\"}}" \
+    http://localhost:18081/v1/payments
+}
+for i in 1 2; do
+  r=$(erase_pay "smoke-erase-$i" "$(tokenize "$(sim_pan 00 $((700 + i)))")" "dev_erase_$i")
+  [[ $(field status <<<"$r") == captured ]] || { echo "erasure payment $i: $r" >&2; exit 1; }
+  erase_ids+=("$(field id <<<"$r")")
+done
+[[ $(shop m_smoke "http://localhost:18081/v1/payments/${erase_ids[0]}" | field customer.email) == "$erase_email" ]] ||
+  { echo "the merchant cannot read its own customer" >&2; exit 1; }
+plain=$("${compose[@]}" exec -T postgres pg_dump -U payflow -d payments --data-only | grep -c "$erase_email" || true)
+[[ "$plain" == 0 ]] || { echo "${plain} rows of the payments database hold the customer's email in the clear" >&2; exit 1; }
+r=$(shop m_smoke -w '\n%{http_code}' -d "{\"email\":\"${erase_email}\"}" http://localhost:18081/v1/customers/erasures)
+[[ $(tail -n1 <<<"$r") == 202 ]] || { echo "erasure: $r" >&2; exit 1; }
+erasure_id=$(head -n -1 <<<"$r" | field id)
+[[ $(head -n -1 <<<"$r" | field payments) == 2 ]] || { echo "erasure covers: $r" >&2; exit 1; }
+erasure_done() { [[ $(shop m_smoke "http://localhost:18082/v1/customers/erasures/${erasure_id}" | field status) == done ]]; }
+wait_until "antifraud applied the erasure" 15 erasure_done
+for id in "${erase_ids[@]}"; do
+  p=$(shop m_smoke "http://localhost:18082/v1/payments/${id}")
+  [[ $(field customer.erased <<<"$p") == True && $(field status <<<"$p") == captured ]] || { echo "after erasure: $p" >&2; exit 1; }
+done
+left=$("${compose[@]}" exec -T postgres pg_dump -U payflow -d antifraud --data-only | grep -c "$erase_email" || true)
+[[ "$left" == 0 ]] || { echo "antifraud still holds the erased email in ${left} rows" >&2; exit 1; }
+left=$("${compose[@]}" exec -T redis redis-cli --scan --pattern "*${erase_email}*" | wc -l)
+[[ "$left" == 0 ]] || { echo "redis still holds ${left} keys of the erased email" >&2; exit 1; }
+echo "ok: the customer is sealed in the event store, erased in payments and antifraud, and the payments are unchanged"
+
+# Every read model equals the replay of its stream after all the traffic above.
+"${compose[@]}" run --rm --no-deps -T payments-1 rebuild-views --check >/dev/null ||
+  { echo "payment_view differs from the event store" >&2; "${compose[@]}" run --rm --no-deps -T payments-1 rebuild-views --check >&2; exit 1; }
+echo "ok: rebuild-views --check finds no difference between the views and the event store"
+
 # Stage 5: card numbers live only in vault. Every PAN used above and by trafficgen (published
 # test cards and the simulator range) is looked for in every other service's database, every
 # Kafka topic and every container's log, and in vault's database too, which holds only ciphertext.

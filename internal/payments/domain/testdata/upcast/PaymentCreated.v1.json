@@ -1,0 +1,1 @@
+{"payment_id":"0193a1e2-0000-7000-8000-000000000001","merchant_id":"m_shop","amount":{"minor":1999,"currency":"USD"},"card_token":"tok_test","card":{"last4":"4242","brand":"visa"},"customer":{"email":"buyer@example.com","ip":"10.0.0.1","device_id":"dev_1"},"initiator":"customer"}

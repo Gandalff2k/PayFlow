@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -16,6 +18,9 @@ import (
 )
 
 // snapshot is a payment plus the times the API shows, both derived from the stream.
+// snapshot is a payment's state plus what the app derives from event times. records holds the
+// events it was built from: all of them after a full load, only those after the stored snapshot
+// otherwise (see state.go), so only a full load may render the timeline.
 type snapshot struct {
 	payment   domain.Payment
 	records   []eventstore.Record
@@ -23,36 +28,41 @@ type snapshot struct {
 	updatedAt time.Time
 	// chargeStart starts the payment's time budget: its creation, or the end of its 3DS challenge.
 	chargeStart   time.Time
+	authStartedAt time.Time
 	refundCreated map[uuid.UUID]time.Time
 	refundUpdated map[uuid.UUID]time.Time
 }
 
 func newSnapshot(records []eventstore.Record) snapshot {
-	s := snapshot{
-		payment:       domain.Rebuild(eventstore.Events(records)),
-		records:       records,
-		refundCreated: map[uuid.UUID]time.Time{},
-		refundUpdated: map[uuid.UUID]time.Time{},
-	}
-	if len(records) == 0 {
-		return s
-	}
-	s.createdAt, s.updatedAt = records[0].RecordedAt, records[len(records)-1].RecordedAt
-	s.chargeStart = s.createdAt
+	return snapshot{refundCreated: map[uuid.UUID]time.Time{}, refundUpdated: map[uuid.UUID]time.Time{}}.extend(records)
+}
+
+// extend applies records that follow s and returns the new state; s is not changed.
+func (s snapshot) extend(records []eventstore.Record) snapshot {
+	next := s
+	next.records = append(slices.Clone(s.records), records...)
+	next.refundCreated, next.refundUpdated = maps.Clone(s.refundCreated), maps.Clone(s.refundUpdated)
 	for _, r := range records {
+		next.payment = domain.Apply(next.payment, r.Event)
+		if next.createdAt.IsZero() {
+			next.createdAt, next.chargeStart = r.RecordedAt, r.RecordedAt
+		}
+		next.updatedAt = r.RecordedAt
 		switch e := r.Event.(type) {
+		case domain.AuthenticationRequired:
+			next.authStartedAt = r.RecordedAt
 		case domain.AuthenticationCompleted:
-			s.chargeStart = r.RecordedAt
+			next.chargeStart = r.RecordedAt
 		case domain.RefundStarted:
-			s.refundCreated[e.RefundID] = r.RecordedAt
-			s.refundUpdated[e.RefundID] = r.RecordedAt
+			next.refundCreated[e.RefundID] = r.RecordedAt
+			next.refundUpdated[e.RefundID] = r.RecordedAt
 		case domain.RefundCompleted:
-			s.refundUpdated[e.RefundID] = r.RecordedAt
+			next.refundUpdated[e.RefundID] = r.RecordedAt
 		case domain.RefundFailed:
-			s.refundUpdated[e.RefundID] = r.RecordedAt
+			next.refundUpdated[e.RefundID] = r.RecordedAt
 		}
 	}
-	return s
+	return next
 }
 
 type PaymentJSON struct {
@@ -73,7 +83,7 @@ type PaymentJSON struct {
 	// ThreeDS is the payment's challenge, once one was asked for.
 	ThreeDS *ThreeDSJSON `json:"three_ds,omitempty"`
 	// Absent for payments created before antifraud existed.
-	Risk *domain.Risk `json:"risk,omitempty"`
+	Risk *RiskJSON `json:"risk,omitempty"`
 	// Renewals only.
 	SubscriptionID *uuid.UUID      `json:"subscription_id,omitempty"`
 	RenewalID      *uuid.UUID      `json:"renewal_id,omitempty"`
@@ -128,7 +138,7 @@ func (s snapshot) paymentJSON() PaymentJSON {
 	p := s.payment
 	out := PaymentJSON{
 		ID: p.ID, MerchantID: p.MerchantID, Status: p.Status, Amount: p.Amount,
-		Refunded: p.Refunded, Decline: p.Decline, Description: p.Description, Customer: p.Customer, Card: p.Card, Risk: p.Risk,
+		Refunded: p.Refunded, Decline: p.Decline, Description: p.Description, Customer: p.Customer, Card: p.Card, Risk: riskJSON(p.Risk),
 		Initiator: string(p.Initiator), SubscriptionID: optionalID(p.SubscriptionID), RenewalID: optionalID(p.RenewalID),
 		Attempts: []AttemptJSON{}, Refunds: []RefundJSON{}, CreatedAt: s.createdAt, UpdatedAt: s.updatedAt,
 	}
@@ -152,6 +162,19 @@ func (s snapshot) paymentJSON() PaymentJSON {
 		out.Disputes = append(out.Disputes, DisputeJSON{ID: d.ID, Status: d.Status, Amount: d.Amount})
 	}
 	return out
+}
+
+// RiskJSON keeps "rules" (ids) from before stage 10 next to the versions in "hits".
+type RiskJSON struct {
+	domain.Risk
+	Rules []string `json:"rules,omitempty"`
+}
+
+func riskJSON(r *domain.Risk) *RiskJSON {
+	if r == nil {
+		return nil
+	}
+	return &RiskJSON{Risk: *r, Rules: r.RuleNames()}
 }
 
 func feeKnown(s domain.Status) bool {
@@ -180,7 +203,10 @@ func (s snapshot) timeline() ([]TimelineEntry, error) {
 			if err := json.Unmarshal(r.Payload, &fields); err != nil {
 				return nil, fmt.Errorf("timeline: %w", err)
 			}
+			// The customer is shown once, opened, at the top of the payment.
 			delete(fields, "card_token")
+			delete(fields, "customer")
+			delete(fields, "customer_sealed")
 			var err error
 			if data, err = json.Marshal(fields); err != nil {
 				return nil, fmt.Errorf("timeline: %w", err)
@@ -191,45 +217,118 @@ func (s snapshot) timeline() ([]TimelineEntry, error) {
 	return out, nil
 }
 
-// project keeps payment_view and refund_view equal to the stream; it runs in the append's
-// transaction so list reads are never behind.
-func project(ctx context.Context, tx pgx.Tx, s snapshot) error {
+// paymentRow is a payment_view row as the stream says it should be.
+type paymentRow struct {
+	ID              uuid.UUID
+	MerchantID      string
+	Status          string
+	AmountMinor     int64
+	Currency        string
+	FeeMinor        *int64
+	RefundedMinor   int64
+	DeclineCategory *string
+	DeclineCode     *string
+	Bank            *string
+	RiskScore       *int
+	ThreeDSResult   *string
+	Version         int
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+}
+
+type refundRow struct {
+	ID          uuid.UUID
+	PaymentID   uuid.UUID
+	Status      string
+	AmountMinor int64
+	Currency    string
+	Reason      *string
+	FailureCode *string
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+}
+
+func (s snapshot) viewRows() (paymentRow, []refundRow) {
 	p := s.payment
-	var declineCategory, declineCode *string
+	row := paymentRow{
+		ID: p.ID, MerchantID: p.MerchantID, Status: string(p.Status), AmountMinor: p.Amount.Minor,
+		Currency: p.Amount.Currency.Code(), RefundedMinor: p.Refunded.Minor, Version: p.Version,
+		CreatedAt: s.createdAt, UpdatedAt: s.updatedAt,
+	}
 	if d := p.Decline; d != nil {
-		c := string(d.Category)
-		declineCategory, declineCode = &c, &d.Code
+		c, code := string(d.Category), d.Code
+		row.DeclineCategory, row.DeclineCode = &c, &code
 	}
-	var fee *int64
 	if feeKnown(p.Status) {
-		fee = &p.Fee.Minor
+		fee := p.Fee.Minor
+		row.FeeMinor = &fee
 	}
-	_, err := tx.Exec(ctx, `
+	if n := len(p.Attempts); n > 0 {
+		b := p.Attempts[n-1].Bank
+		row.Bank = &b
+	}
+	if p.Risk != nil && !p.Risk.Unavailable {
+		score := p.Risk.Score
+		row.RiskScore = &score
+	}
+	if a := p.Authentication; a != nil && a.Result != "" {
+		r := a.Result
+		row.ThreeDSResult = &r
+	}
+	refunds := make([]refundRow, 0, len(p.Refunds))
+	for _, r := range p.Refunds {
+		refunds = append(refunds, refundRow{
+			ID: r.ID, PaymentID: p.ID, Status: string(r.Status), AmountMinor: r.Amount.Minor, Currency: r.Amount.Currency.Code(),
+			Reason: nonEmpty(r.Reason), FailureCode: nonEmpty(r.FailureCode),
+			CreatedAt: s.refundCreated[r.ID], UpdatedAt: s.refundUpdated[r.ID],
+		})
+	}
+	return row, refunds
+}
+
+func nonEmpty(v string) *string {
+	if v == "" {
+		return nil
+	}
+	return &v
+}
+
+// project keeps payment_view and refund_view equal to the stream; it runs in the append's
+// transaction so list reads are never behind. A row only moves forward: rebuild-views, reading a
+// stream while a live append projects a newer version, cannot write the older one over it.
+// It reports whether the rows were written.
+func project(ctx context.Context, tx pgx.Tx, s snapshot) (bool, error) {
+	row, refunds := s.viewRows()
+	tag, err := tx.Exec(ctx, `
 		INSERT INTO payment_view (id, merchant_id, status, amount_minor, currency, fee_minor, refunded_minor,
-		                          decline_category, decline_code, version, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+		                          decline_category, decline_code, bank, risk_score, three_ds_result, version, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
 		ON CONFLICT (id) DO UPDATE SET
 			status = EXCLUDED.status, fee_minor = EXCLUDED.fee_minor, refunded_minor = EXCLUDED.refunded_minor,
 			decline_category = EXCLUDED.decline_category, decline_code = EXCLUDED.decline_code,
-			version = EXCLUDED.version, updated_at = EXCLUDED.updated_at`,
-		p.ID, p.MerchantID, p.Status, p.Amount.Minor, p.Amount.Currency.Code(), fee, p.Refunded.Minor,
-		declineCategory, declineCode, p.Version, s.createdAt, s.updatedAt)
+			bank = EXCLUDED.bank, risk_score = EXCLUDED.risk_score, three_ds_result = EXCLUDED.three_ds_result,
+			version = EXCLUDED.version, updated_at = EXCLUDED.updated_at
+		WHERE payment_view.version <= EXCLUDED.version`,
+		row.ID, row.MerchantID, row.Status, row.AmountMinor, row.Currency, row.FeeMinor, row.RefundedMinor,
+		row.DeclineCategory, row.DeclineCode, row.Bank, row.RiskScore, row.ThreeDSResult, row.Version, row.CreatedAt, row.UpdatedAt)
 	if err != nil {
-		return fmt.Errorf("project payment %s: %w", p.ID, err)
+		return false, fmt.Errorf("project payment %s: %w", row.ID, err)
 	}
-	for _, r := range p.Refunds {
+	if tag.RowsAffected() == 0 {
+		return false, nil
+	}
+	for _, r := range refunds {
 		_, err := tx.Exec(ctx, `
 			INSERT INTO refund_view (id, payment_id, status, amount_minor, currency, reason, failure_code, created_at, updated_at)
-			VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), NULLIF($7, ''), $8, $9)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 			ON CONFLICT (id) DO UPDATE SET
 				status = EXCLUDED.status, failure_code = EXCLUDED.failure_code, updated_at = EXCLUDED.updated_at`,
-			r.ID, p.ID, r.Status, r.Amount.Minor, r.Amount.Currency.Code(), r.Reason, r.FailureCode,
-			s.refundCreated[r.ID], s.refundUpdated[r.ID])
+			r.ID, r.PaymentID, r.Status, r.AmountMinor, r.Currency, r.Reason, r.FailureCode, r.CreatedAt, r.UpdatedAt)
 		if err != nil {
-			return fmt.Errorf("project refund %s: %w", r.ID, err)
+			return false, fmt.Errorf("project refund %s: %w", r.ID, err)
 		}
 	}
-	return nil
+	return true, nil
 }
 
 func loadSnapshot(ctx context.Context, q db.Querier, id uuid.UUID) (snapshot, error) {
@@ -241,23 +340,27 @@ func loadSnapshot(ctx context.Context, q db.Querier, id uuid.UUID) (snapshot, er
 }
 
 type PaymentSummary struct {
-	ID         uuid.UUID     `json:"id"`
-	MerchantID string        `json:"merchant_id"`
-	Status     string        `json:"status"`
-	Amount     money.Amount  `json:"amount"`
-	Fee        *money.Amount `json:"fee"`
-	Refunded   money.Amount  `json:"refunded"`
-	CreatedAt  time.Time     `json:"created_at"`
-	UpdatedAt  time.Time     `json:"updated_at"`
+	ID            uuid.UUID     `json:"id"`
+	MerchantID    string        `json:"merchant_id"`
+	Status        string        `json:"status"`
+	Amount        money.Amount  `json:"amount"`
+	Fee           *money.Amount `json:"fee"`
+	Refunded      money.Amount  `json:"refunded"`
+	Bank          *string       `json:"bank"`
+	RiskScore     *int          `json:"risk_score"`
+	ThreeDSResult *string       `json:"three_ds_result"`
+	CreatedAt     time.Time     `json:"created_at"`
+	UpdatedAt     time.Time     `json:"updated_at"`
 }
 
-func listPayments(ctx context.Context, q db.Querier, merchantID string, before *uuid.UUID, limit int) ([]PaymentSummary, error) {
+func listPayments(ctx context.Context, q db.Querier, merchantID, bank string, before *uuid.UUID, limit int) ([]PaymentSummary, error) {
 	rows, err := q.Query(ctx, `
-		SELECT id, merchant_id, status, amount_minor, currency, fee_minor, refunded_minor, created_at, updated_at
+		SELECT id, merchant_id, status, amount_minor, currency, fee_minor, refunded_minor, bank, risk_score, three_ds_result,
+		       created_at, updated_at
 		FROM payment_view
-		WHERE merchant_id = $1 AND ($2::uuid IS NULL OR id < $2)
+		WHERE merchant_id = $1 AND ($2::uuid IS NULL OR id < $2) AND ($4 = '' OR bank = $4)
 		ORDER BY id DESC
-		LIMIT $3`, merchantID, before, limit)
+		LIMIT $3`, merchantID, before, limit, bank)
 	if err != nil {
 		return nil, fmt.Errorf("list payments: %w", err)
 	}
@@ -271,7 +374,8 @@ func listPayments(ctx context.Context, q db.Querier, merchantID string, before *
 			fee      *int64
 			refunded int64
 		)
-		if err := rows.Scan(&s.ID, &s.MerchantID, &s.Status, &amount, &currency, &fee, &refunded, &s.CreatedAt, &s.UpdatedAt); err != nil {
+		if err := rows.Scan(&s.ID, &s.MerchantID, &s.Status, &amount, &currency, &fee, &refunded, &s.Bank, &s.RiskScore,
+			&s.ThreeDSResult, &s.CreatedAt, &s.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("scan payment: %w", err)
 		}
 		s.CreatedAt, s.UpdatedAt = s.CreatedAt.UTC(), s.UpdatedAt.UTC()

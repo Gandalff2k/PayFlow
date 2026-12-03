@@ -17,6 +17,7 @@ import (
 	"github.com/Gandalff2k/PayFlow/internal/platform/grpcx"
 	"github.com/Gandalff2k/PayFlow/internal/platform/httpx"
 	"github.com/Gandalff2k/PayFlow/internal/platform/kafka"
+	"github.com/Gandalff2k/PayFlow/internal/platform/outbox"
 	"github.com/Gandalff2k/PayFlow/migrations"
 )
 
@@ -34,7 +35,8 @@ func initAntifraud(ctx context.Context, env platform.Env) (platform.Components, 
 	fanout, err8 := config.Int("ANTIFRAUD_LINK_FANOUT", 50)
 	grpcAddr := config.String("GRPC_ADDR", ":9090")
 	threeDS, err7 := antifraud.ParseThreeDSPolicy(config.String("ANTIFRAUD_3DS_POLICY", ""))
-	if err := errors.Join(err1, err2, err3, err4, err5, err6, err7, err8); err != nil {
+	relayCfg, err9 := outbox.RelayConfigFromEnv()
+	if err := errors.Join(err1, err2, err3, err4, err5, err6, err7, err8, err9); err != nil {
 		return platform.Components{}, fmt.Errorf("config: %w", err)
 	}
 	redisOpts, err := redis.ParseURL(redisURL)
@@ -82,6 +84,26 @@ func initAntifraud(ctx context.Context, env platform.Env) (platform.Components, 
 		pool.Close()
 		return platform.Components{}, err
 	}
+	erasures, err := kafka.NewConsumer(kafka.ConsumerConfig{
+		Brokers:        brokers,
+		Group:          antifraud.ErasuresConsumer,
+		Topics:         map[string]string{contracts.TopicCustomersEvents: contracts.TopicCustomersEvents + ".dlq." + antifraud.ErasuresConsumer},
+		MaxAttempts:    5,
+		BaseBackoff:    200 * time.Millisecond,
+		HandlerTimeout: 10 * time.Second,
+	}, antifraud.NewEraser(store, rdb, env.Registry).Handle, env.Log, env.Registry)
+	if err != nil {
+		_ = rdb.Close()
+		pool.Close()
+		return platform.Components{}, err
+	}
+	producer, err := kafka.NewProducer(brokers)
+	if err != nil {
+		_ = rdb.Close()
+		pool.Close()
+		return platform.Components{}, err
+	}
+	relay := outbox.NewRelay(pool, producer, relayCfg, env.Log, env.Registry)
 	srv := grpcx.NewServer(env.Log, env.Registry)
 	antifraudv1.RegisterAntifraudServiceServer(srv, antifraud.NewGRPCServer(svc, env.Log))
 
@@ -95,9 +117,12 @@ func initAntifraud(ctx context.Context, env platform.Env) (platform.Components, 
 			{Name: "disputes-consumer", Run: disputes.Run},
 			{Name: "declines-consumer", Run: declines.Run},
 			{Name: "rules-reload", Run: rules.Run},
+			{Name: "erasures-consumer", Run: erasures.Run},
+			{Name: "outbox-relay", Run: relay.Run},
 		},
 		Routes: antifraud.NewHTTPHandler(store, int64(minShadow), env.Log).Routes,
 		Close: func() {
+			producer.Close()
 			_ = rdb.Close()
 			pool.Close()
 		},

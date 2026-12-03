@@ -9,6 +9,7 @@ import (
 	"github.com/Gandalff2k/PayFlow/internal/platform/config"
 	"github.com/Gandalff2k/PayFlow/internal/platform/db"
 	"github.com/Gandalff2k/PayFlow/internal/platform/httpx"
+	"github.com/Gandalff2k/PayFlow/internal/platform/keyring"
 	"github.com/Gandalff2k/PayFlow/internal/vault"
 	"github.com/Gandalff2k/PayFlow/migrations"
 )
@@ -26,7 +27,10 @@ func initVault(ctx context.Context, env platform.Env) (platform.Components, erro
 	if err := errors.Join(err1, err2, err3, err4, err5); err != nil {
 		return platform.Components{}, fmt.Errorf("config: %w", err)
 	}
-	keys, err1 := vault.ParseKeyring(keysSpec, activeKey)
+	keys, err1 := keyring.Parse(keysSpec, activeKey)
+	if err1 != nil {
+		err1 = fmt.Errorf("VAULT_KEYS: %w", err1)
+	}
 	fingerprint, err2 := vault.ParseFingerprintKey(fingerprintKey)
 	callers, err3 := vault.ParseCallers(callersSpec)
 	if err := errors.Join(err1, err2, err3); err != nil {

@@ -24,6 +24,10 @@ x-payments: &payments
     VAULT_API_KEY: dev-payments-vault-key
     # bank-sim's 3DS access control server (stage 8).
     ACS_URL: http://bank-sim:8080
+    # Master keys that wrap the per-customer keys, and the HMAC key of email subjects (stage 10).
+    PII_KEYS: dev1:1VPHEKXkfOdbRMTUrMZxlBmYN6ZjvMOZhWjMjsFwszw=
+    PII_ACTIVE_KEY: dev1
+    PII_SUBJECT_KEY: k7EXD20cnufbbhoT47e7ADz2ORlZ+zwI0yT8nnLS/vg=
   depends_on:
     payments-migrate:
       condition: service_completed_successfully
@@ -289,12 +293,15 @@ services:
           --partitions 12 --config retention.ms=2592000000
         $$topics --bootstrap-server kafka:9092 --create --if-not-exists --topic settlement.events \
           --partitions 12 --config retention.ms=2592000000
+        $$topics --bootstrap-server kafka:9092 --create --if-not-exists --topic customers.events \
+          --partitions 12 --config retention.ms=604800000
         for dlq in payments.events.dlq.ledger payments.events.dlq.billing payments.events.dlq.webhooks \
                    payments.events.dlq.antifraud-declines \
                    billing.events.dlq.payments billing.events.dlq.webhooks \
                    disputes.events.dlq.payments-disputes disputes.events.dlq.antifraud-disputes \
                    disputes.events.dlq.billing disputes.events.dlq.webhooks \
-                   settlement.events.dlq.webhooks; do
+                   settlement.events.dlq.webhooks \
+                   customers.events.dlq.payments-erasures customers.events.dlq.antifraud-erasures; do
           $$topics --bootstrap-server kafka:9092 --create --if-not-exists --topic "$$dlq" \
             --partitions 1 --config retention.ms=2592000000
         done

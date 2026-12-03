@@ -60,13 +60,20 @@ func (c *Client) Check(ctx context.Context, req app.RiskRequest) (domain.Risk, e
 	if err != nil {
 		return domain.Risk{}, fmt.Errorf("antifraud check: %w", err)
 	}
+	risk := domain.Risk{Score: int(resp.GetScore()), RulesetVersion: resp.GetRulesetVersion()}
+	for _, h := range resp.GetHits() {
+		risk.Hits = append(risk.Hits, domain.RuleHit{Rule: h.GetRuleId(), Version: int(h.GetVersion())})
+	}
 	switch resp.GetDecision() {
 	case antifraudv1.Decision_DECISION_APPROVE:
-		return domain.Risk{Decision: domain.RiskApprove, Score: int(resp.GetScore())}, nil
+		risk.Decision = domain.RiskApprove
+		return risk, nil
 	case antifraudv1.Decision_DECISION_DECLINE:
-		return domain.Risk{Decision: domain.RiskDecline, Rules: resp.GetRules(), Score: int(resp.GetScore())}, nil
+		risk.Decision = domain.RiskDecline
+		return risk, nil
 	case antifraudv1.Decision_DECISION_CHALLENGE:
-		return domain.Risk{Decision: domain.RiskChallenge, Rules: resp.GetRules(), Score: int(resp.GetScore())}, nil
+		risk.Decision = domain.RiskChallenge
+		return risk, nil
 	default:
 		// REVIEW is reserved for manual review, which payments does not handle; it is treated
 		// like no answer, so the merchant's fail policy decides.
