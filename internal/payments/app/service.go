@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -58,6 +59,8 @@ type Config struct {
 	// SnapshotEvery saves the payment's state each time its version crosses a multiple of it; 0
 	// turns snapshots off.
 	SnapshotEvery int
+	// Guard holds the breakers and bulkheads; nil gives one with breakers off and no caps.
+	Guard *Guard
 }
 
 // A failover attempt shorter than this would mostly time out, and a timeout cannot fail over.
@@ -93,6 +96,13 @@ type Service struct {
 func NewService(pool *pgxpool.Pool, banks map[string]Bank, risk RiskChecker, cards card.Resolver, cfg Config, log *slog.Logger, reg prometheus.Registerer) *Service {
 	if cfg.Customers == nil {
 		cfg.Customers = ephemeralCustomers()
+	}
+	if cfg.Guard == nil {
+		names := make([]string, 0, len(banks))
+		for name := range banks {
+			names = append(names, name)
+		}
+		cfg.Guard = NewGuard(GuardConfig{}, names, prometheus.NewRegistry())
 	}
 	s := &Service{
 		pool: pool, banks: banks, risk: risk, cards: cards, log: log, idem: idempotency.Store{Lease: cfg.IdempotencyLease}, cfg: cfg, now: time.Now,
@@ -229,10 +239,11 @@ func (s *Service) Charge(ctx context.Context, req ChargeRequest) (Response, erro
 // in one transaction. A declined payment is over at once: its response is stored and returned
 // (resp.Status != 0). Otherwise the card comes back for the bank call, so vault is asked once.
 func (s *Service) createPayment(ctx context.Context, req ChargeRequest, paymentID uuid.UUID) (snapshot, *card.Card, Response, error) {
-	firstBank, ok := s.cfg.Routes.Next(req.Amount.Currency, nil)
-	if !ok {
+	if _, ok := s.cfg.Routes.Next(req.Amount.Currency, nil); !ok {
 		return snapshot{}, nil, Response{}, fmt.Errorf("no bank route for %s", req.Amount.Currency.Code())
 	}
+	// "" when every bank of the route is skipped: the payment is declined without a call.
+	firstBank, _ := s.nextBank(req.Amount.Currency, nil)
 	attemptID, err := uuid.NewV7()
 	if err != nil {
 		return snapshot{}, nil, Response{}, fmt.Errorf("attempt id: %w", err)
@@ -360,9 +371,23 @@ func (s *Service) chargeAttempt(ctx context.Context, p domain.Payment, c card.Ca
 	if !ok {
 		return nil, fmt.Errorf("attempt %s: unknown bank %s", a.ID, a.Bank)
 	}
-	result, err := b.Charge(ctx, a.ID, p.ID, c, p.Amount, p.Authenticated())
+	var (
+		result bank.ChargeResult
+		err    = errNotCalled
+	)
+	if done, admitted := s.cfg.Guard.AcquireBank(a.Bank); admitted {
+		guarded(done, func() bool {
+			result, err = b.Charge(ctx, a.ID, p.ID, c, p.Amount, p.Authenticated())
+			return bankFailed(result, err)
+		})
+	}
 	var code string
 	switch {
+	case errors.Is(err, errNotCalled):
+		// The breaker opened or the bulkhead filled after the bank was picked: nothing was sent,
+		// so this fails over like a bank that refused the connection.
+		s.attempts.WithLabelValues(a.Bank, "skipped").Inc()
+		code = domain.CodeBankUnreachable
 	case errors.Is(err, bank.ErrNotSent):
 		s.attempts.WithLabelValues(a.Bank, "unreachable").Inc()
 		code = domain.CodeBankUnreachable
@@ -387,7 +412,7 @@ func (s *Service) chargeAttempt(ctx context.Context, p domain.Payment, c card.Ca
 	if !domain.FailsOver(code) || s.cfg.NoFailover[p.MerchantID] || budgetEnd.Sub(s.now()) < minAttemptTime {
 		return cmd, nil
 	}
-	if nextBank, found := s.cfg.Routes.Next(p.Amount.Currency, p.TriedBanks()); found {
+	if nextBank, found := s.nextBank(p.Amount.Currency, p.TriedBanks()); found {
 		id, idErr := uuid.NewV7()
 		if idErr != nil {
 			return nil, fmt.Errorf("attempt id: %w", idErr)
@@ -398,7 +423,26 @@ func (s *Service) chargeAttempt(ctx context.Context, p domain.Payment, c card.Ca
 	return cmd, nil
 }
 
-var errRollback = errors.New("rollback")
+var (
+	errRollback  = errors.New("rollback")
+	errNotCalled = errors.New("bank not called")
+)
+
+// nextBank is the first bank of the currency's route not in tried whose breaker and bulkhead let
+// a charge through now. Skipped banks are not tried: no attempt is recorded for them.
+func (s *Service) nextBank(currency money.Currency, tried []string) (string, bool) {
+	skip := slices.Clone(tried)
+	for {
+		name, ok := s.cfg.Routes.Next(currency, skip)
+		if !ok {
+			return "", false
+		}
+		if s.cfg.Guard.Available(name) {
+			return name, true
+		}
+		skip = append(skip, name)
+	}
+}
 
 func (s *Service) Refund(ctx context.Context, req RefundRequest) (Response, error) {
 	logging.SetCorrelationID(ctx, req.PaymentID.String())

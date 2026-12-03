@@ -60,6 +60,7 @@ const (
 // Codes set by payments itself rather than by a bank.
 const (
 	CodeBankUnreachable  = "bank_unreachable"
+	CodeProcessingError  = "processing_error"
 	CodeBankTimeout      = "bank_timeout"
 	CodeFraudSuspected   = "fraud_suspected"
 	CodeRiskUnavailable  = "risk_unavailable"

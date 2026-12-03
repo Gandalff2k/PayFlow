@@ -225,6 +225,7 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /v1/test/cards/script", s.setScript)
 	mux.HandleFunc("POST /v1/test/cards/charges", s.cardCharges)
 	mux.HandleFunc("GET /v1/test/banks", s.listBanks)
+	mux.HandleFunc("GET /v1/test/captures", s.listCaptures)
 	mux.HandleFunc("PUT /v1/test/banks/{bank}/mode", s.setMode)
 	s.chargebackRoutes(mux)
 	s.settlementRoutes(mux)
@@ -557,6 +558,28 @@ func (s *Server) cardCharges(w http.ResponseWriter, r *http.Request) {
 		return cmp.Compare(a.AttemptID, b.AttemptID)
 	})
 	writeJSON(w, out)
+}
+
+// Capture is a charge the bank approved and did not reverse, as the invariants checker sees it.
+type Capture struct {
+	Bank      string       `json:"bank"`
+	BankRef   string       `json:"bank_ref"`
+	Reference string       `json:"reference"`
+	Amount    money.Amount `json:"amount"`
+	Refunded  int64        `json:"refunded_minor"`
+}
+
+func (s *Server) listCaptures(w http.ResponseWriter, _ *http.Request) {
+	s.mu.Lock()
+	out := []Capture{}
+	for name, b := range s.banks {
+		for ref, c := range b.captures {
+			out = append(out, Capture{Bank: name, BankRef: ref, Reference: c.reference, Amount: c.amount, Refunded: c.refunded})
+		}
+	}
+	s.mu.Unlock()
+	slices.SortFunc(out, func(a, b Capture) int { return cmp.Compare(a.Reference+a.BankRef, b.Reference+b.BankRef) })
+	writeJSON(w, map[string]any{"captures": out})
 }
 
 func (s *Server) listBanks(w http.ResponseWriter, _ *http.Request) {

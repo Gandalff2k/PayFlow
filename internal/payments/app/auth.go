@@ -111,8 +111,13 @@ func (s *Service) settleAuthentication(ctx context.Context, snap snapshot, acsSt
 	}
 	// The issuer, not the acquirer, asked for the challenge, so any bank may charge with it:
 	// prefer one this payment has not tried, else start over from the first.
-	bankName, ok := s.cfg.Routes.Next(p.Amount.Currency, p.TriedBanks())
+	bankName, ok := s.nextBank(p.Amount.Currency, p.TriedBanks())
 	if !ok {
+		bankName, ok = s.nextBank(p.Amount.Currency, nil)
+	}
+	if !ok {
+		// Every bank is skipped: the attempt goes to the first one, is refused by its breaker
+		// without a call, and the payment is declined.
 		bankName, _ = s.cfg.Routes.Next(p.Amount.Currency, nil)
 	}
 	cmd := domain.CompleteAuthentication{

@@ -907,6 +907,34 @@ echo "ok: the customer is sealed in the event store, erased in payments and anti
   { echo "payment_view differs from the event store" >&2; "${compose[@]}" run --rm --no-deps -T payments-1 rebuild-views --check >&2; exit 1; }
 echo "ok: rebuild-views --check finds no difference between the views and the event store"
 
+# Stage 11: a bank that is down is skipped once its breaker opens. bank_a fails every charge with
+# processing_error; after ten calls on a replica its breaker opens and a USD payment there starts
+# at bank_b with no attempt at bank_a. Then bank_a comes back and the half-open probe closes it.
+breaker() { curl -fsS "http://localhost:$1/metrics" | awk '$1 == "payments_breaker_state{target=\"bank_a\"}" {printf "%d", $2}'; }
+curl -fsS -X PUT -H 'Content-Type: application/json' -d '{"mode":"down"}' http://localhost:18089/v1/test/banks/bank_a/mode >/dev/null
+for i in $(seq 1 12); do
+  r=$(pay "smoke-breaker-$i" 700 "$ok_token" 18081 | head -n -1)
+  [[ $(field status <<<"$r") == captured ]] || { echo "payment $i with bank_a down: $r" >&2; exit 1; }
+done
+[[ $(breaker 18081) == 2 ]] || { echo "bank_a breaker on payments-1: $(breaker 18081)" >&2; exit 1; }
+r=$(pay smoke-breaker-open 700 "$ok_token" 18081 | head -n -1)
+[[ $(field attempts.0.bank <<<"$r") == bank_b && $(field status <<<"$r") == captured ]] ||
+  { echo "payment with the breaker open: $r" >&2; exit 1; }
+curl -fsS -X PUT -H 'Content-Type: application/json' -d '{"mode":"normal"}' http://localhost:18089/v1/test/banks/bank_a/mode >/dev/null
+probe_closes() {
+  local r
+  r=$(pay "smoke-breaker-probe-$RANDOM" 700 "$ok_token" 18081 | head -n -1)
+  [[ $(field attempts.0.bank <<<"$r") == bank_a && $(breaker 18081) == 0 ]]
+}
+wait_until "bank_a back through the half-open probe" 25 probe_closes
+echo "ok: bank_a's breaker opened after its failures, payments skipped it, and the probe closed it"
+
+# What must hold whatever happened above: no payment charged twice, payments and the banks agree,
+# the ledger balances and booked every charge once, nothing stuck, every outbox drained.
+go run ./cmd/invariants -settle 60s ||
+  { echo "invariants failed after the smoke run" >&2; exit 1; }
+echo "ok: invariants hold after the whole smoke run"
+
 # Stage 5: card numbers live only in vault. Every PAN used above and by trafficgen (published
 # test cards and the simulator range) is looked for in every other service's database, every
 # Kafka topic and every container's log, and in vault's database too, which holds only ciphertext.

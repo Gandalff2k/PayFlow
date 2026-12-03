@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/pressly/goose/v3"
 	"github.com/pressly/goose/v3/lock"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/Gandalff2k/PayFlow/internal/platform/httpx"
 )
@@ -86,4 +87,25 @@ func Migrate(ctx context.Context, url string, fsys fs.FS, log *slog.Logger) erro
 		log.Info("migration applied", slog.String("source", r.Source.Path), slog.Duration("took", r.Duration))
 	}
 	return nil
+}
+
+// RegisterPoolMetrics exposes the pool's size and waits under the pool label: a pool that keeps
+// running empty is where requests queue before they reach Postgres.
+func RegisterPoolMetrics(reg prometheus.Registerer, name string, pool *pgxpool.Pool) {
+	labels := prometheus.Labels{"pool": name}
+	stat := func(f func(*pgxpool.Stat) float64) func() float64 {
+		return func() float64 { return f(pool.Stat()) }
+	}
+	reg.MustRegister(
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "db_pool_acquired_conns", Help: "Connections in use.", ConstLabels: labels},
+			stat(func(s *pgxpool.Stat) float64 { return float64(s.AcquiredConns()) })),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "db_pool_idle_conns", Help: "Open connections not in use.", ConstLabels: labels},
+			stat(func(s *pgxpool.Stat) float64 { return float64(s.IdleConns()) })),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "db_pool_max_conns", Help: "Pool size.", ConstLabels: labels},
+			stat(func(s *pgxpool.Stat) float64 { return float64(s.MaxConns()) })),
+		prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "db_pool_empty_acquire_total", Help: "Acquires that had to wait for a connection.", ConstLabels: labels},
+			stat(func(s *pgxpool.Stat) float64 { return float64(s.EmptyAcquireCount()) })),
+		prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "db_pool_acquire_wait_seconds_total", Help: "Time spent waiting for a connection.", ConstLabels: labels},
+			stat(func(s *pgxpool.Stat) float64 { return s.AcquireDuration().Seconds() })),
+	)
 }

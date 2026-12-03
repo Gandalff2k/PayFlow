@@ -24,7 +24,7 @@ type Create struct {
 	Card        CardSummary
 	Description string
 	Customer    Customer
-	// Bank is the first bank to try; unused when Risk declines.
+	// Bank is the first bank to try; unused when Risk declines. "" when no bank can be tried now.
 	Bank      string
 	Initiator Initiator
 	// CardDecline is set when vault did not resolve the token (card_not_found, vault_unavailable);
@@ -201,6 +201,11 @@ func decideCreate(p Payment, c Create) ([]Event, error) {
 	assessed := RiskAssessed{Risk: c.Risk}
 	switch c.Risk.Decision {
 	case RiskApprove:
+		if c.Bank == "" {
+			// Every bank's breaker is open or its bulkhead full (stage 11): declined at once, soft,
+			// with no bank to name, so the merchant may retry.
+			return []Event{created, assessed, PaymentDeclined{Decline: Decline{Category: DeclineSoft, Code: CodeProcessingError}}}, nil
+		}
 		return []Event{created, assessed, AttemptStarted{AttemptID: c.AttemptID, Bank: c.Bank}}, nil
 	case RiskChallenge:
 		if c.Initiator != InitiatorCustomer {

@@ -69,6 +69,7 @@ type Consumer struct {
 	log     *slog.Logger
 	client  *kgo.Client
 	records *prometheus.CounterVec
+	lag     *prometheus.HistogramVec
 
 	mu    sync.Mutex
 	parts map[topicPartition]*partitionWorker
@@ -83,17 +84,18 @@ func NewConsumer(cfg ConsumerConfig, handle Handler, log *slog.Logger, reg prome
 		parts: map[topicPartition]*partitionWorker{},
 	}
 	// A service may run several consumers (payments: renewals and disputes); they share the
-	// counter, told apart by its consumer label.
-	if err := reg.Register(c.records); err != nil {
-		var already prometheus.AlreadyRegisteredError
-		if !errors.As(err, &already) {
-			return nil, fmt.Errorf("register consumer metrics: %w", err)
-		}
-		existing, ok := already.ExistingCollector.(*prometheus.CounterVec)
-		if !ok {
-			return nil, fmt.Errorf("register consumer metrics: %w", err)
-		}
-		c.records = existing
+	// metrics, told apart by the consumer label.
+	var err error
+	if c.records, err = registerShared(reg, c.records); err != nil {
+		return nil, err
+	}
+	lag := prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "consumer_lag_seconds",
+		Help:    "From the record's append to Kafka to its handler returning, per consumer.",
+		Buckets: []float64{.01, .025, .05, .1, .25, .5, 1, 2, 5, 10, 30, 60},
+	}, []string{"consumer"})
+	if c.lag, err = registerShared(reg, lag); err != nil {
+		return nil, err
 	}
 	cl, err := kgo.NewClient(
 		kgo.SeedBrokers(strings.Split(cfg.Brokers, ",")...),
@@ -112,6 +114,22 @@ func NewConsumer(cfg ConsumerConfig, handle Handler, log *slog.Logger, reg prome
 	}
 	c.client = cl
 	return c, nil
+}
+
+func registerShared[T prometheus.Collector](reg prometheus.Registerer, col T) (T, error) {
+	err := reg.Register(col)
+	if err == nil {
+		return col, nil
+	}
+	var already prometheus.AlreadyRegisteredError
+	if !errors.As(err, &already) {
+		return col, fmt.Errorf("register consumer metrics: %w", err)
+	}
+	existing, ok := already.ExistingCollector.(T)
+	if !ok {
+		return col, fmt.Errorf("register consumer metrics: %w", err)
+	}
+	return existing, nil
 }
 
 func (c *Consumer) Run(ctx context.Context) error {
@@ -325,6 +343,7 @@ func (w *partitionWorker) process(ctx context.Context, rec *kgo.Record) bool {
 		cancel()
 		if err == nil {
 			w.c.records.WithLabelValues(cfg.Group, string(outcome)).Inc()
+			w.c.lag.WithLabelValues(cfg.Group).Observe(time.Since(rec.Timestamp).Seconds())
 			return true
 		}
 		if errors.Is(err, ErrPermanent) || attempt >= cfg.MaxAttempts {

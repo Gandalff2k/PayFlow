@@ -207,6 +207,14 @@ func TestRiskDecisionsAtCreate(t *testing.T) {
 	if _, err := Decide(Payment{}, Create{PaymentID: uuid.New(), Amount: money.New(1, money.USD)}); !errors.Is(err, ErrInvalidTransition) {
 		t.Fatalf("create without a risk decision: %v", err)
 	}
+	noBank := mustDecide(t, Payment{}, Create{
+		PaymentID: uuid.New(), AttemptID: uuid.New(), MerchantID: "m_1", Amount: money.New(100, money.USD),
+		CardToken: "tok_ok", Risk: Risk{Decision: RiskApprove},
+	})
+	if noBank.Status != StatusDeclined || len(noBank.Attempts) != 0 || noBank.Decline.Code != CodeProcessingError ||
+		noBank.Decline.Category != DeclineSoft || noBank.Decline.Bank != "" {
+		t.Fatalf("every bank skipped: %+v", noBank)
+	}
 }
 
 func TestCardDeclinesAtCreate(t *testing.T) {

@@ -5,7 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
+	"strings"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/Gandalff2k/PayFlow/internal/contracts"
 	"github.com/Gandalff2k/PayFlow/internal/payments/acs"
@@ -62,6 +66,8 @@ type settings struct {
 	authSweep                 app.AuthSweepConfig
 	customers                 *app.Customers
 	snapshotEvery             int
+	guard                     app.GuardConfig
+	apiConns, workerConns     int
 }
 
 func loadSettings() (settings, error) {
@@ -132,6 +138,23 @@ func loadSettings() (settings, error) {
 	collect(err)
 	s.snapshotEvery, err = config.Int("PAYMENTS_SNAPSHOT_EVERY", 0)
 	collect(err)
+	s.guard.Breakers = config.String("BANK_BREAKERS", "on") != "off"
+	s.guard.Window, err = config.Duration("BREAKER_WINDOW", 10*time.Second)
+	collect(err)
+	minCalls, err := config.Int("BREAKER_MIN_CALLS", 10)
+	collect(err)
+	s.guard.MinCalls = uint32(max(minCalls, 1)) //nolint:gosec // clamped to at least 1
+	rate, err := strconv.ParseFloat(config.String("BREAKER_FAILURE_RATE", "0.5"), 64)
+	collect(err)
+	s.guard.FailureRate = rate
+	s.guard.OpenFor, err = config.Duration("BREAKER_OPEN_FOR", 10*time.Second)
+	collect(err)
+	s.guard.MaxInFlight, err = config.Int("BANK_MAX_IN_FLIGHT", 64)
+	collect(err)
+	s.apiConns, err = config.Int("DB_MAX_CONNS", 20)
+	collect(err)
+	s.workerConns, err = config.Int("DB_WORKER_MAX_CONNS", 8)
+	collect(err)
 	if len(errs) > 0 {
 		return s, fmt.Errorf("config: %w", errors.Join(errs...))
 	}
@@ -164,6 +187,15 @@ func customersFromEnv() (*app.Customers, error) {
 	return app.NewCustomers(master, subjectKey), nil
 }
 
+// withMaxConns sets pgxpool's pool size in the connection string.
+func withMaxConns(databaseURL string, n int) string {
+	sep := "?"
+	if strings.Contains(databaseURL, "?") {
+		sep = "&"
+	}
+	return databaseURL + sep + "pool_max_conns=" + strconv.Itoa(n)
+}
+
 // authenticator is nil without ACS_URL: a payment asked to authenticate is then declined
 // authentication_unavailable.
 func authenticator(url string, timeout time.Duration) app.Authenticator {
@@ -178,28 +210,43 @@ func initPayments(ctx context.Context, env platform.Env) (platform.Components, e
 	if err != nil {
 		return platform.Components{}, err
 	}
-	pool, err := db.Connect(ctx, cfg.databaseURL)
+	// Two pools: a backlog of background work (recovery after an outage, a burst of renewals)
+	// cannot take the connections merchant requests need, and the reverse.
+	pool, err := db.Connect(ctx, withMaxConns(cfg.databaseURL, cfg.apiConns))
 	if err != nil {
 		return platform.Components{}, err
 	}
-	producer, err := kafka.NewProducer(cfg.kafkaBrokers)
+	workerPool, err := db.Connect(ctx, withMaxConns(cfg.databaseURL, cfg.workerConns))
 	if err != nil {
 		pool.Close()
+		return platform.Components{}, err
+	}
+	db.RegisterPoolMetrics(env.Registry, "api", pool)
+	db.RegisterPoolMetrics(env.Registry, "worker", workerPool)
+	closePools := func() {
+		workerPool.Close()
+		pool.Close()
+	}
+	producer, err := kafka.NewProducer(cfg.kafkaBrokers)
+	if err != nil {
+		closePools()
 		return platform.Components{}, err
 	}
 
 	antifraud, err := risk.Dial(cfg.antifraudAddr)
 	if err != nil {
 		producer.Close()
-		pool.Close()
+		closePools()
 		return platform.Components{}, err
 	}
 	banks := map[string]app.Bank{}
 	env.Registry.MustRegister(eventstore.Upcasts)
+	var bankNames []string
 	for name, c := range bank.NewClients(cfg.banks, cfg.bankTimeout, env.Registry) {
 		banks[name] = c
+		bankNames = append(bankNames, name)
 	}
-	svc := app.NewService(pool, banks, antifraud, vault.New(cfg.vaultURL, cfg.vaultAPIKey), app.Config{
+	appCfg := app.Config{
 		Routes:           cfg.routes,
 		Pricing:          domain.Pricing{BPS: int64(cfg.feeBPS), FixedMinor: int64(cfg.feeFixed)},
 		IdempotencyLease: cfg.lease,
@@ -213,11 +260,18 @@ func initPayments(ctx context.Context, env platform.Env) (platform.Components, e
 		ACSTimeout:       cfg.acsTimeout,
 		Customers:        cfg.customers,
 		SnapshotEvery:    cfg.snapshotEvery,
-	}, env.Log, env.Registry)
-	recovery := svc.NewRecovery(cfg.recovery, env.Log, env.Registry)
-	authSweep := svc.NewAuthSweep(cfg.authSweep, env.Log, env.Registry)
+		Guard:            app.NewGuard(cfg.guard, bankNames, env.Registry),
+	}
+	cards := vault.New(cfg.vaultURL, cfg.vaultAPIKey)
+	// The two services share the breakers; their own metrics are told apart by pool.
+	svc := app.NewService(pool, banks, antifraud, cards, appCfg, env.Log,
+		prometheus.WrapRegistererWith(prometheus.Labels{"pool": "api"}, env.Registry))
+	workerSvc := app.NewService(workerPool, banks, antifraud, cards, appCfg, env.Log,
+		prometheus.WrapRegistererWith(prometheus.Labels{"pool": "worker"}, env.Registry))
+	recovery := workerSvc.NewRecovery(cfg.recovery, env.Log, env.Registry)
+	authSweep := workerSvc.NewAuthSweep(cfg.authSweep, env.Log, env.Registry)
 	api := httpapi.New(svc, env.Log, env.Registry)
-	relay := outbox.NewRelay(pool, producer, cfg.relay, env.Log, env.Registry)
+	relay := outbox.NewRelay(workerPool, producer, cfg.relay, env.Log, env.Registry)
 	renewalConsumer, err := kafka.NewConsumer(kafka.ConsumerConfig{
 		Brokers: cfg.kafkaBrokers,
 		Group:   renewals.Name,
@@ -227,11 +281,11 @@ func initPayments(ctx context.Context, env platform.Env) (platform.Components, e
 		MaxAttempts:    kafka.AttemptsToOutlast(cfg.lease, renewalBackoff),
 		BaseBackoff:    renewalBackoff,
 		HandlerTimeout: cfg.budget + 10*time.Second,
-	}, renewals.Handler{Payments: svc}.Handle, env.Log, env.Registry)
+	}, renewals.Handler{Payments: workerSvc}.Handle, env.Log, env.Registry)
 	if err != nil {
 		_ = antifraud.Close()
 		producer.Close()
-		pool.Close()
+		closePools()
 		return platform.Components{}, err
 	}
 	disputeConsumer, err := kafka.NewConsumer(kafka.ConsumerConfig{
@@ -243,11 +297,11 @@ func initPayments(ctx context.Context, env platform.Env) (platform.Components, e
 		MaxAttempts:    kafka.AttemptsToOutlast(time.Minute, 200*time.Millisecond),
 		BaseBackoff:    200 * time.Millisecond,
 		HandlerTimeout: 10 * time.Second,
-	}, disputes.Handler{Payments: svc}.Handle, env.Log, env.Registry)
+	}, disputes.Handler{Payments: workerSvc}.Handle, env.Log, env.Registry)
 	if err != nil {
 		_ = antifraud.Close()
 		producer.Close()
-		pool.Close()
+		closePools()
 		return platform.Components{}, err
 	}
 
@@ -258,11 +312,11 @@ func initPayments(ctx context.Context, env platform.Env) (platform.Components, e
 		MaxAttempts:    5,
 		BaseBackoff:    200 * time.Millisecond,
 		HandlerTimeout: 10 * time.Second,
-	}, erasures.Handler{Payments: svc}.Handle, env.Log, env.Registry)
+	}, erasures.Handler{Payments: workerSvc}.Handle, env.Log, env.Registry)
 	if err != nil {
 		_ = antifraud.Close()
 		producer.Close()
-		pool.Close()
+		closePools()
 		return platform.Components{}, err
 	}
 
@@ -280,7 +334,7 @@ func initPayments(ctx context.Context, env platform.Env) (platform.Components, e
 		Close: func() {
 			_ = antifraud.Close()
 			producer.Close()
-			pool.Close()
+			closePools()
 		},
 	}, nil
 }

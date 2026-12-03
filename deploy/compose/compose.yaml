@@ -28,6 +28,8 @@ x-payments: &payments
     PII_KEYS: dev1:1VPHEKXkfOdbRMTUrMZxlBmYN6ZjvMOZhWjMjsFwszw=
     PII_ACTIVE_KEY: dev1
     PII_SUBJECT_KEY: k7EXD20cnufbbhoT47e7ADz2ORlZ+zwI0yT8nnLS/vg=
+    # Bank breakers (stage 11); BANK_BREAKERS=off make chaos-up gives H7's baseline.
+    BANK_BREAKERS: ${BANK_BREAKERS:-on}
   depends_on:
     payments-migrate:
       condition: service_completed_successfully
@@ -185,6 +187,10 @@ x-settlement: &settlement
 services:
   postgres:
     image: postgres:17.6
+    # Every service's pools together reach about 160 connections at full load (payments alone 2 ×
+    # 28 since stage 11 split its pool); the default 100 refused new connections in the first
+    # 200 RPS run.
+    command: ["postgres", "-c", "max_connections=300"]
     environment:
       POSTGRES_USER: payflow
       POSTGRES_PASSWORD: payflow
@@ -252,6 +258,8 @@ services:
     image: prom/prometheus:v3.5.0
     command:
       - --config.file=/etc/prometheus/prometheus.yml
+      # k6 writes its results here during load runs (stage 11).
+      - --web.enable-remote-write-receiver
     ports:
       - "19090:9090"
     volumes:
@@ -566,6 +574,22 @@ services:
       - billing-1
       - bank-sim
     restart: unless-stopped
+
+  # Load runs (stage 11): make load SCENARIO=steady|ramp|soak. Not started by make up.
+  k6:
+    image: grafana/k6:1.0.0
+    profiles: ["load"]
+    command: ["run", "-o", "experimental-prometheus-rw", "/load/payments.js"]
+    environment:
+      SCENARIO: steady
+      K6_PROMETHEUS_RW_SERVER_URL: http://prometheus:9090/api/v1/write
+      K6_PROMETHEUS_RW_TREND_STATS: p(50),p(95),p(99)
+    volumes:
+      - ../load:/load:ro
+    depends_on:
+      - payments-1
+      - payments-2
+      - vault
 
   merchant-sim:
     build:
