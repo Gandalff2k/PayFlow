@@ -741,6 +741,8 @@ wait_until "both antifraud replicas on one ruleset" 5 same_ruleset
 echo "ok: the stage 4 rules and link_to_blocked run as data; both replicas on ruleset $(af_version 18092)"
 
 # Two new rules in shadow: any JPY payment declined, and a 3DS challenge band for big USD amounts.
+# Each new version bumps the ruleset, so both replicas have them at the version before plus two.
+rs_before=$(af_version 18092)
 new_rule() { af -d "$1" http://localhost:18092/v1/rules; }
 r=$(new_rule '{"rule_id":"smoke_jpy","kind":"amount","params":{"currency":"JPY","threshold_minor":1},"action":"decline"}')
 [[ $(field mode <<<"$r") == shadow ]] || { echo "new rule: $r" >&2; exit 1; }
@@ -756,7 +758,7 @@ af_pay() { # merchant key minor currency device
     -d "{\"amount\":{\"minor\":$3,\"currency\":\"$4\"},\"card_token\":\"$(tokenize "$(sim_pan 00 $((900 + RANDOM % 99999)))")\",\"customer\":{\"email\":\"af@example.com\",\"device_id\":\"$5\",\"ip\":\"203.0.113.90\"}}" \
     http://localhost:18081/v1/payments
 }
-wait_until "both replicas see the shadow versions" 5 same_ruleset "$(( $(af_version 18092) ))"
+wait_until "both replicas see the shadow versions" 5 same_ruleset "$((rs_before + 2))"
 r=$(af_pay m_smoke smoke-jpy-shadow 500 JPY dev_af_1)
 [[ $(field status <<<"$r") == captured ]] || { echo "a shadow rule decided: $r" >&2; exit 1; }
 jpy_pid=$(field id <<<"$r")
@@ -772,12 +774,13 @@ enough() { (( $(seen_of smoke_jpy "$jpy_v") >= 300 && $(seen_of smoke_big "$big_
 curl -fsS -X PUT -H 'Content-Type: application/json' -d '{"rate":40}' http://localhost:18094/v1/scenarios/legit >/dev/null
 wait_until "300 checks in shadow" 60 enough
 curl -fsS -X PUT -H 'Content-Type: application/json' -d '{"rate":0}' http://localhost:18094/v1/scenarios/legit >/dev/null
+# Read before activating: a replica's metric read after it may still show the older version.
+before_activation=$(af_version 18092)
 for rv in "smoke_jpy/${jpy_v}" "smoke_big/${big_v}"; do
   code=$(af -o /dev/null -w '%{http_code}' -X POST "http://localhost:18092/v1/rules/${rv%/*}/versions/${rv#*/}/activate")
   [[ $code == 200 ]] || { echo "activate ${rv}: HTTP ${code}" >&2; exit 1; }
 done
-activated_at=$(af_version 18092)
-wait_until "both replicas on the activated ruleset" 2 same_ruleset "$activated_at"
+wait_until "both replicas on the activated ruleset" 2 same_ruleset "$((before_activation + 2))"
 r=$(af_pay m_smoke smoke-jpy-active 500 JPY dev_af_2)
 [[ $(field status <<<"$r") == declined && $(field risk.rules.0 <<<"$r") == smoke_jpy ]] || { echo "an active rule did not decide: $r" >&2; exit 1; }
 echo "ok: after 300 checks in shadow the versions activate, and both replicas use them within 2 s"
@@ -804,16 +807,32 @@ r=$(ring_pay smoke-ring-1 "$(tokenize "$(sim_pan 00 950)")" dev_ring_smoke_1)
 [[ $(field status <<<"$r") == captured ]] || { echo "first ring payment: $r" >&2; exit 1; }
 ring_fp=$(shop m_fraud "http://localhost:18092/v1/decisions?limit=200" | python3 -c 'import json,sys
 print(next(x["card_fingerprint"] for x in json.load(sys.stdin)["decisions"] if x["payment_id"] == sys.argv[1]))' "$(field id <<<"$r")")
+before_block=$(af_version 18092)
 af -d "{\"kind\":\"card\",\"value\":\"${ring_fp}\",\"reason\":\"smoke: as a lost fraud dispute\"}" http://localhost:18092/v1/blocklist >/dev/null
-wait_until "both replicas on the new blocklist" 2 same_ruleset "$(af_version 18092)"
+wait_until "both replicas on the new blocklist" 2 same_ruleset "$((before_block + 1))"
 sleep 1
 r=$(ring_pay smoke-ring-2 "$(tokenize "$(sim_pan 00 951)")" dev_ring_smoke_2)
 [[ $(field status <<<"$r") == declined && $(field risk.rules.0 <<<"$r") == link_to_blocked ]] || { echo "second ring payment: $r" >&2; exit 1; }
 echo "ok: link_to_blocked declines a new card on a new device through the email it shares with a blocked card"
 
-counted=$( { curl -fsS http://localhost:18092/metrics; curl -fsS http://localhost:18093/metrics; } \
-  | awk '$1 == "antifraud_declines_counted_total{result=\"counted\"}" {s += $2} END {printf "%d", s}')
-(( counted > 0 )) || { echo "antifraud counted no bank declines from payments.events" >&2; exit 1; }
+# Bank declines are counted only while some rule, active or shadow, counts them; the seeded rules
+# do not. A shadow declines rule (H3's tuning candidate), then a payment the issuer declines.
+before_declines=$(af_version 18092)
+r=$(new_rule '{"rule_id":"smoke_device_declines","kind":"velocity","params":{"key":"device","count":"declines","window":"10m","threshold":3},"action":"score","weight":40,"applies_to":"cit"}')
+[[ $(field mode <<<"$r") == shadow ]] || { echo "declines rule: $r" >&2; exit 1; }
+wait_until "both replicas see the declines rule" 5 same_ruleset "$((before_declines + 1))"
+nsf_pan=$(sim_pan 00 960)
+script_card "$nsf_pan" '["insufficient_funds"]' >/dev/null
+r=$(shop m_smoke -H "Idempotency-Key: smoke-declines-1" \
+  -d "{\"amount\":{\"minor\":500,\"currency\":\"USD\"},\"card_token\":\"$(tokenize "$nsf_pan")\",\"customer\":{\"device_id\":\"dev_declines_smoke\"}}" \
+  http://localhost:18081/v1/payments)
+[[ $(field decline.code <<<"$r") == insufficient_funds ]] || { echo "issuer decline: $r" >&2; exit 1; }
+declines_counted() {
+  counted=$( { curl -fsS http://localhost:18092/metrics; curl -fsS http://localhost:18093/metrics; } \
+    | awk '$1 == "antifraud_declines_counted_total{result=\"counted\"}" {s += $2} END {printf "%d", s}')
+  (( counted > 0 ))
+}
+wait_until "antifraud to count the bank decline from payments.events" 10 declines_counted
 report=$(go run ./cmd/fraudreport 2>&1) || { echo "fraud report: ${report}" >&2; exit 1; }
 grep -q '| device_card_velocity v1 | active |' <<<"$report" || { echo "fraud report has no device rule: ${report}" >&2; exit 1; }
 echo "ok: antifraud counts bank declines per device (${counted}); make fraud-report joins hits with trafficgen's labels"
