@@ -38,6 +38,7 @@ func TestMain(m *testing.M) {
 type world struct {
 	payments, ledger *pgxpool.Pool
 	captures         []banksim.Capture
+	bankStarted      time.Time
 }
 
 func (w *world) payment(t *testing.T, status string, age time.Duration) uuid.UUID {
@@ -75,7 +76,7 @@ func (w *world) capture(id uuid.UUID) {
 func (w *world) run(t *testing.T) map[string]int {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(rw).Encode(map[string]any{"captures": w.captures})
+		_ = json.NewEncoder(rw).Encode(map[string]any{"captures": w.captures, "started": w.bankStarted})
 	}))
 	defer srv.Close()
 	results, err := invariants.Run(t.Context(), invariants.Config{
@@ -132,5 +133,24 @@ func TestEachCheckFindsItsViolation(t *testing.T) {
 	}
 	if got := w.run(t); fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("got  %v\nwant %v", got, want)
+	}
+}
+
+// bank-sim keeps captures in memory: after it restarts, payments charged before are not at the
+// bank, and that is no violation. One charged after the restart and missing still is.
+func TestBankRestartForgetsEarlierCaptures(t *testing.T) {
+	_, payments := pg.NewDatabase(t, migrations.Payments())
+	_, ledger := pg.NewDatabase(t, migrations.Ledger())
+	w := &world{payments: payments, ledger: ledger, bankStarted: time.Now().Add(-time.Minute)}
+
+	before := w.payment(t, "captured", time.Hour)
+	w.post(t, before, 1000, -1000)
+	if n := w.run(t)["bank captures and charged payments match"]; n != 0 {
+		t.Fatalf("a payment from before the restart counted as missing at the bank: %d", n)
+	}
+	after := w.payment(t, "captured", 0)
+	w.post(t, after, 1000, -1000)
+	if n := w.run(t)["bank captures and charged payments match"]; n != 1 {
+		t.Fatalf("a payment from after the restart missing at the bank: got %d violations, want 1", n)
 	}
 }

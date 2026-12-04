@@ -1,6 +1,7 @@
 COMPOSE := docker compose -f deploy/compose/compose.yaml
 
-.PHONY: build lint test test-integration up down clean logs smoke proto demo demo-stop fraud-report invariants load chaos chaos-up
+.PHONY: build lint test test-integration test-integration-pgbouncer up down clean logs smoke proto demo demo-stop fraud-report invariants load chaos chaos-up \
+	k8s-up k8s-down k8s-lint k8s-smoke k8s-experiment k8s-load
 
 build:
 	go build ./...
@@ -13,6 +14,11 @@ test:
 
 test-integration:
 	go test -race -tags=integration ./...
+
+# The suites that touch Postgres hardest, through PgBouncer in transaction mode as on the cluster.
+test-integration-pgbouncer:
+	TEST_PGBOUNCER=1 go test -race -tags=integration ./internal/payments/... ./internal/platform/outbox/ \
+		./internal/platform/idempotency/ ./internal/platform/scheduler/
 
 up:
 	$(COMPOSE) up -d --build --wait
@@ -58,3 +64,29 @@ chaos-up:
 
 chaos:
 	EXP=$(or $(EXP),all) ./scripts/chaos.sh
+
+# A local k3d cluster with the whole stack: operators, Postgres, Kafka, monitoring, services.
+# AUTOSCALE=0 keeps every service at fixed replicas (the baseline of the stage 13 ramp).
+k8s-up:
+	./scripts/k8s-up.sh
+
+k8s-down:
+	k3d cluster delete payflow
+
+# Both charts rendered and checked against the Kubernetes schemas; CRDs (CNPG, Strimzi,
+# ServiceMonitor) are checked by the operators at install.
+k8s-lint:
+	helm lint deploy/helm/platform deploy/helm/payflow
+	helm template platform deploy/helm/platform | kubeconform -strict -summary -ignore-missing-schemas
+	helm template payflow deploy/helm/payflow | kubeconform -strict -summary -ignore-missing-schemas
+
+k8s-smoke:
+	./scripts/k8s-smoke.sh
+
+# Under k6 at 200/s: EXP=rollout or EXP=pg-failover.
+k8s-experiment:
+	EXP=$(or $(EXP),rollout) ./scripts/k8s-experiment.sh
+
+# k6 on the cluster, then a table per minute: SCENARIO=ramp (default), steady, soak.
+k8s-load:
+	SCENARIO=$(or $(SCENARIO),ramp) ./scripts/k8s-load.sh

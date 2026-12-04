@@ -1,0 +1,60 @@
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: pg
+spec:
+  instances: {{ .Values.postgres.instances }}
+  imageName: {{ .Values.postgres.image }}
+  storage:
+    size: {{ .Values.postgres.storage }}
+  # A deleted primary first waits for its clients to disconnect (smart shutdown), 180 s by
+  # default. The services' pools never disconnect on their own, so the replica was promoted only
+  # after those 180 s. Five seconds, then a fast shutdown that ends open transactions.
+  smartShutdownTimeout: {{ .Values.postgres.smartShutdownTimeout }}
+  stopDelay: {{ .Values.postgres.stopDelay }}
+  switchoverDelay: {{ .Values.postgres.stopDelay }}
+  resources: {{- toYaml .Values.postgres.resources | nindent 4 }}
+  postgresql:
+    parameters:
+      max_connections: {{ .Values.postgres.maxConnections | quote }}
+    # A service's role reaches its own database and no other: the database enforces what was
+    # a code rule in compose, where every service shares one superuser.
+    pg_hba:
+      {{- range .Values.databases }}
+      - hostssl {{ . }} {{ . }} all scram-sha-256
+      - host all {{ . }} all reject
+      {{- end }}
+      - hostssl all payflow_readonly all scram-sha-256
+---
+{{- range .Values.databases }}
+apiVersion: postgresql.cnpg.io/v1
+kind: DatabaseRole
+metadata:
+  name: {{ . }}
+spec:
+  cluster: {name: pg}
+  name: {{ . }}
+  login: true
+  passwordSecret: {name: pg-role-{{ . }}}
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Database
+metadata:
+  name: {{ . }}
+spec:
+  cluster: {name: pg}
+  name: {{ . }}
+  owner: {{ . }}
+---
+{{- end }}
+# invariants and fraudreport read several databases.
+apiVersion: postgresql.cnpg.io/v1
+kind: DatabaseRole
+metadata:
+  name: payflow-readonly
+spec:
+  cluster: {name: pg}
+  name: payflow_readonly
+  login: true
+  inRoles: [pg_read_all_data]
+  passwordSecret: {name: pg-role-readonly}

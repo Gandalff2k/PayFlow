@@ -1,0 +1,61 @@
+# One database, owned by a role of the same name, per service. The role reads its password from
+# the Secret pg-role-<name> that scripts/k8s-secrets.sh creates.
+databases: [payments, vault, antifraud, billing, ledger, webhooks, disputes, settlement]
+
+postgres:
+  instances: 2
+  image: ghcr.io/cloudnative-pg/postgresql:17.6
+  storage: 5Gi
+  # As in compose until the pooler of stage 13: every service's pools together.
+  maxConnections: "300"
+  smartShutdownTimeout: 5
+  stopDelay: 30
+  resources:
+    requests: {cpu: "1", memory: 1Gi}
+    limits: {memory: 2Gi}
+
+kafka:
+  version: 4.2.2
+  storage: 5Gi
+  resources:
+    requests: {cpu: 500m, memory: 1Gi}
+    limits: {memory: 2Gi}
+
+# Partitions and retention as in compose's kafka-init.
+topics:
+  - {name: payments.events, partitions: 12, retentionMs: 604800000}
+  - {name: billing.events, partitions: 12, retentionMs: 604800000}
+  - {name: disputes.events, partitions: 12, retentionMs: 2592000000}
+  - {name: settlement.events, partitions: 12, retentionMs: 2592000000}
+  - {name: customers.events, partitions: 12, retentionMs: 604800000}
+dlqs:
+  - payments.events.dlq.ledger
+  - payments.events.dlq.billing
+  - payments.events.dlq.webhooks
+  - payments.events.dlq.antifraud-declines
+  - billing.events.dlq.payments
+  - billing.events.dlq.webhooks
+  - disputes.events.dlq.payments-disputes
+  - disputes.events.dlq.antifraud-disputes
+  - disputes.events.dlq.billing
+  - disputes.events.dlq.webhooks
+  - settlement.events.dlq.webhooks
+  - customers.events.dlq.payments-erasures
+  - customers.events.dlq.antifraud-erasures
+
+redis:
+  image: redis:7.4.5
+  storage: 1Gi
+
+# PgBouncer between the services and Postgres (stage 13).
+pooler:
+  enabled: true
+  instances: 2
+  # Client side, per PgBouncer instance: every pod's pool at every service's maximum replicas
+  # must fit, which the services chart checks at render time (connectionBudget there).
+  maxClientConn: 1000
+  # Server side, per (database, role) pair and instance. Postgres's CPU is the limit (stage 11),
+  # so few server connections that stay busy beat many that wait on each other.
+  defaultPoolSize: 6
+  # pgx prepares every statement; PgBouncer tracks them per server connection in transaction mode.
+  maxPreparedStatements: 200

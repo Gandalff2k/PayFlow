@@ -1,0 +1,23 @@
+# CloudNativePG's exporters: per instance (replication, connections) and per PgBouncer (pools,
+# clients waiting).
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: pg-instances
+spec:
+  selector:
+    matchLabels: {cnpg.io/cluster: pg, cnpg.io/podRole: instance}
+  podMetricsEndpoints:
+    - {port: metrics, interval: 5s}
+{{- if .Values.pooler.enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: pg-pooler-rw
+spec:
+  selector:
+    matchLabels: {cnpg.io/poolerName: pg-pooler-rw}
+  podMetricsEndpoints:
+    - {port: metrics, interval: 5s}
+{{- end }}

@@ -1,0 +1,24 @@
+{{- /*
+The connection budget: every pod's pool at every service's largest replica count must fit what
+it connects to, PgBouncer's client limit or Postgres's own. Raising a maximum without the budget
+fails `helm template`, not Postgres at the peak of a ramp.
+*/ -}}
+{{- $total := 0 }}
+{{- $lines := list }}
+{{- range $name, $entry := .Values.services }}
+{{- $svc := include "payflow.svc" (dict "root" $ "svc" $entry) | fromYaml }}
+{{- if $svc.database }}
+{{- $replicas := int $svc.replicas }}
+{{- if $.Values.autoscaling.enabled }}
+{{- with $svc.hpa }}{{ $replicas = int .max }}{{ end }}
+{{- with $svc.keda }}{{ $replicas = int .max }}{{ end }}
+{{- end }}
+{{- $conns := mul $replicas (int $svc.dbPool) }}
+{{- $total = add $total $conns }}
+{{- $lines = append $lines (printf "%s %d × %d" $name $replicas (int $svc.dbPool)) }}
+{{- end }}
+{{- end }}
+{{- $limit := ternary (int .Values.pooler.maxClientConn) (int .Values.postgresMaxConnections) .Values.pooler.enabled }}
+{{- if gt (int $total) $limit }}
+{{- fail (printf "connection budget: %d client connections at maximum replicas (%s) exceed %d %s" (int $total) (join ", " $lines) $limit (ternary "PgBouncer clients" "Postgres connections" .Values.pooler.enabled)) }}
+{{- end }}

@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/url"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -30,6 +31,10 @@ import (
 type Postgres struct {
 	container *tcpostgres.PostgresContainer
 	adminURL  string
+	// With TEST_PGBOUNCER=1, tests reach their databases through PgBouncer in transaction mode,
+	// as the services do on the cluster since stage 13; migrations still connect directly.
+	bouncer    testcontainers.Container
+	bouncerURL *url.URL
 }
 
 func StartPostgres(ctx context.Context) (*Postgres, error) {
@@ -46,10 +51,69 @@ func StartPostgres(ctx context.Context) (*Postgres, error) {
 	if err != nil {
 		return nil, fmt.Errorf("postgres url: %w", err)
 	}
-	return &Postgres{container: c, adminURL: u}, nil
+	p := &Postgres{container: c, adminURL: u}
+	if os.Getenv("TEST_PGBOUNCER") == "1" {
+		if err := p.startBouncer(ctx); err != nil {
+			p.Stop()
+			return nil, err
+		}
+	}
+	return p, nil
 }
 
-func (p *Postgres) Stop() { _ = testcontainers.TerminateContainer(p.container) }
+// The settings that matter are the cluster's: transaction mode and protocol-level prepared
+// statements, which pgx uses for every query.
+const bouncerIni = `[databases]
+* = host=%s port=5432
+[pgbouncer]
+listen_addr = 0.0.0.0
+listen_port = 6432
+auth_type = plain
+auth_file = /etc/pgbouncer/userlist.txt
+pool_mode = transaction
+max_client_conn = 1000
+default_pool_size = 20
+max_prepared_statements = 200
+`
+
+func (p *Postgres) startBouncer(ctx context.Context) error {
+	ip, err := p.container.ContainerIP(ctx)
+	if err != nil {
+		return fmt.Errorf("postgres ip: %w", err)
+	}
+	b, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
+		ContainerRequest: testcontainers.ContainerRequest{
+			Image:        "edoburu/pgbouncer:v1.26.1-p0",
+			ExposedPorts: []string{"6432/tcp"},
+			Files: []testcontainers.ContainerFile{
+				{Reader: strings.NewReader(fmt.Sprintf(bouncerIni, ip)), ContainerFilePath: "/etc/pgbouncer/pgbouncer.ini", FileMode: 0o644},
+				{Reader: strings.NewReader(`"payflow" "payflow"` + "\n"), ContainerFilePath: "/etc/pgbouncer/userlist.txt", FileMode: 0o644},
+			},
+			WaitingFor: wait.ForListeningPort("6432/tcp"),
+		},
+		Started: true,
+	})
+	if err != nil {
+		return fmt.Errorf("start pgbouncer: %w", err)
+	}
+	p.bouncer = b
+	endpoint, err := b.PortEndpoint(ctx, "6432/tcp", "")
+	if err != nil {
+		return fmt.Errorf("pgbouncer endpoint: %w", err)
+	}
+	if p.bouncerURL, err = url.Parse(p.adminURL); err != nil {
+		return fmt.Errorf("pgbouncer url: %w", err)
+	}
+	p.bouncerURL.Host = endpoint
+	return nil
+}
+
+func (p *Postgres) Stop() {
+	if p.bouncer != nil {
+		_ = testcontainers.TerminateContainer(p.bouncer)
+	}
+	_ = testcontainers.TerminateContainer(p.container)
+}
 
 var dbSeq atomic.Int64
 
@@ -73,6 +137,11 @@ func (p *Postgres) NewDatabase(t testing.TB, migrations fs.FS) (string, *pgxpool
 	u.Path = "/" + name
 	if err = db.Migrate(ctx, u.String(), migrations, slog.New(slog.NewTextHandler(io.Discard, nil))); err != nil {
 		t.Fatal(err)
+	}
+	if p.bouncerURL != nil {
+		through := *p.bouncerURL
+		through.Path = "/" + name
+		u = &through
 	}
 	pool, err := db.Connect(ctx, u.String())
 	if err != nil {

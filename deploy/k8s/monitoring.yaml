@@ -1,0 +1,33 @@
+# kube-prometheus-stack, trimmed to what one laptop needs: Prometheus, Grafana with the compose
+# dashboard, kube-state-metrics (replica counts, stage 13).
+alertmanager: {enabled: false}
+nodeExporter: {enabled: false}
+kubeEtcd: {enabled: false}
+kubeControllerManager: {enabled: false}
+kubeScheduler: {enabled: false}
+kubeProxy: {enabled: false}
+defaultRules: {create: false}
+prometheus:
+  ingress:
+    enabled: true
+    hosts: [prometheus.localhost]
+  prometheusSpec:
+    scrapeInterval: 5s
+    retention: 2d
+    # k6 writes its results here during load runs.
+    enableRemoteWriteReceiver: true
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+    resources:
+      requests: {cpu: 200m, memory: 512Mi}
+      limits: {memory: 2Gi}
+grafana:
+  adminPassword: admin
+  grafana.ini:
+    auth.anonymous: {enabled: true, org_role: Admin}
+    auth: {disable_login_form: true}
+  ingress:
+    enabled: true
+    hosts: [grafana.localhost]
+  sidecar:
+    dashboards: {enabled: true, label: grafana_dashboard, searchNamespace: ALL}

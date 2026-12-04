@@ -82,3 +82,5 @@ func DecodeKey(encoded string) ([]byte, error) {
 	}
 	return raw, nil
 }
+
+func (k *Keyring) Active() string { return k.active }

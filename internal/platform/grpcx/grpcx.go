@@ -11,6 +11,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
 )
 
@@ -37,7 +38,12 @@ func NewServer(log *slog.Logger, reg prometheus.Registerer) *grpc.Server {
 		}()
 		return handler(ctx, req)
 	}
-	return grpc.NewServer(grpc.UnaryInterceptor(interceptor))
+	// Clients balance over the addresses DNS gave them when they connected, and resolve again only
+	// when a connection ends. Ending each one after a while lets a pod added by a scale-out get
+	// its share within a minute; the grace lets calls in flight finish.
+	return grpc.NewServer(grpc.UnaryInterceptor(interceptor), grpc.KeepaliveParams(keepalive.ServerParameters{
+		MaxConnectionAge: 30 * time.Second, MaxConnectionAgeGrace: 5 * time.Second,
+	}))
 }
 
 // Serve listens on addr until ctx ends, then stops gracefully: in-flight calls finish, new ones are

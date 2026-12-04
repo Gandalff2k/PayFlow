@@ -154,7 +154,8 @@ type Server struct {
 	now      func() time.Time
 	requests *prometheus.CounterVec
 
-	epoch string
+	epoch   string
+	started time.Time
 
 	mu        sync.Mutex
 	scripts   map[string][]string
@@ -183,6 +184,7 @@ func New(cfg Config, reg prometheus.Registerer) *Server {
 			Help: "Requests to the simulated banks by bank, operation and result status.",
 		}, []string{"bank", "operation", "status"}),
 		epoch:     uuid.NewString(),
+		started:   time.Now(),
 		scripts:   map[string][]string{},
 		banks:     map[string]*bank{},
 		synthetic: map[fileKey]syntheticFile{},
@@ -579,7 +581,8 @@ func (s *Server) listCaptures(w http.ResponseWriter, _ *http.Request) {
 	}
 	s.mu.Unlock()
 	slices.SortFunc(out, func(a, b Capture) int { return cmp.Compare(a.Reference+a.BankRef, b.Reference+b.BankRef) })
-	writeJSON(w, map[string]any{"captures": out})
+	// The captures live in memory: a restarted bank-sim knows only what was charged since started.
+	writeJSON(w, map[string]any{"captures": out, "started": s.started})
 }
 
 func (s *Server) listBanks(w http.ResponseWriter, _ *http.Request) {

@@ -9,6 +9,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/resolver/dns"
 
 	antifraudv1 "github.com/Gandalff2k/PayFlow/internal/gen/antifraud/v1"
 	"github.com/Gandalff2k/PayFlow/internal/payments/app"
@@ -28,6 +29,10 @@ var reconnectBackoff = backoff.Config{BaseDelay: 100 * time.Millisecond, Multipl
 // Dial connects lazily. With a dns:/// target every resolved replica gets a connection and calls
 // are spread round robin; gRPC otherwise pins all calls to the first backend it reached.
 func Dial(target string) (*Client, error) {
+	// The resolver looks antifraud up again only when a connection fails, and by default not
+	// sooner than 30 s after the last lookup. Behind a headless Service the lookup after an outage
+	// finds no pods, so payments would keep the fail policy for up to 30 s after antifraud is back.
+	dns.SetMinResolutionInterval(time.Second)
 	conn, err := grpc.NewClient(target,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultServiceConfig(`{"loadBalancingConfig": [{"round_robin": {}}]}`),

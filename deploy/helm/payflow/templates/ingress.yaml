@@ -1,0 +1,17 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: payflow
+spec:
+  rules:
+    {{- range $name, $svc := .Values.services }}
+    {{- with $svc.ingressHost }}
+    - host: {{ . }}.{{ $.Values.ingress.domain }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service: {name: {{ $name }}, port: {name: http}}
+    {{- end }}
+    {{- end }}

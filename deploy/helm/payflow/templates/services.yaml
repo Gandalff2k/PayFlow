@@ -1,0 +1,130 @@
+{{- range $name, $entry := .Values.services }}
+{{- $svc := include "payflow.svc" (dict "root" $ "svc" $entry) | fromYaml }}
+{{- $ctx := dict "root" $ "name" $name "svc" $svc }}
+{{- $autoscaled := and $.Values.autoscaling.enabled (or $svc.hpa $svc.keda) }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels: {{- include "payflow.labels" $ctx | nindent 4 }}
+spec:
+  {{- if not $autoscaled }}
+  replicas: {{ $svc.replicas }}
+  {{- end }}
+  strategy:
+    {{- if $svc.recreate }}
+    type: Recreate
+    {{- else }}
+    type: RollingUpdate
+    # A new pod is ready before an old one leaves.
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
+    {{- end }}
+  selector:
+    matchLabels: {app.kubernetes.io/name: {{ $name }}}
+  template:
+    metadata:
+      labels: {{- include "payflow.labels" $ctx | nindent 8 }}
+    spec:
+      {{- include "payflow.podSecurity" $ctx | nindent 6 }}
+      terminationGracePeriodSeconds: {{ add $svc.preStopSleep 30 }}
+      containers:
+        - name: {{ $name }}
+          {{- include "payflow.container" $ctx | nindent 10 }}
+          ports:
+            - {name: http, containerPort: 8080}
+            {{- with $svc.grpcPort }}
+            - {name: grpc, containerPort: {{ . }}}
+            {{- end }}
+          resources: {{- toYaml $svc.resources | nindent 12 }}
+          startupProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 2
+            failureThreshold: 30
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 2
+            failureThreshold: 2
+          {{- if gt (int $svc.preStopSleep) 0 }}
+          lifecycle:
+            preStop:
+              sleep: {seconds: {{ $svc.preStopSleep }}}
+          {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels: {{- include "payflow.labels" $ctx | nindent 4 }}
+spec:
+  selector: {app.kubernetes.io/name: {{ $name }}}
+  ports:
+    - {name: http, port: 8080, targetPort: http}
+---
+{{- with $svc.grpcPort }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-grpc
+  labels: {{- include "payflow.labels" $ctx | nindent 4 }}
+spec:
+  clusterIP: None
+  selector: {app.kubernetes.io/name: {{ $name }}}
+  ports:
+    - {name: grpc, port: {{ . }}, targetPort: grpc}
+---
+{{- end }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ $name }}
+  labels: {{- include "payflow.labels" $ctx | nindent 4 }}
+spec:
+  selector:
+    matchLabels: {app.kubernetes.io/name: {{ $name }}}
+  endpoints:
+    # The services' own labels (endpoint, job-free names) win over the scrape's target labels,
+    # so the compose dashboard's queries work unchanged.
+    - {port: http, path: /metrics, interval: 5s, honorLabels: true}
+---
+{{- if gt (int $svc.replicas) 1 }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $name }}
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: {app.kubernetes.io/name: {{ $name }}}
+---
+{{- end }}
+{{- if $svc.database }}
+# Runs before any Deployment changes; a failed migration fails the release.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name }}-migrate
+  labels: {{- include "payflow.labels" $ctx | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  backoffLimit: 1
+  template:
+    metadata:
+      # Not the service's name label: its Service and PDB must not select this pod.
+      labels:
+        app.kubernetes.io/name: {{ $name }}-migrate
+        app.kubernetes.io/part-of: payflow
+    spec:
+      {{- include "payflow.podSecurity" $ctx | nindent 6 }}
+      restartPolicy: Never
+      containers:
+        - name: migrate
+          args: [migrate]
+          {{- include "payflow.container" (merge (dict "migrate" true) $ctx) | nindent 10 }}
+---
+{{- end }}
+{{- end }}

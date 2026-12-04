@@ -117,6 +117,37 @@ that there is no double charge, the ledger balances and nothing is stuck. It was
 | antifraud or Redis down | The merchant's fail policy applies at once; p99 unchanged |
 | A payments replica killed | The other replica serves; recovery finishes the killed replica's attempts |
 
+### Kubernetes
+
+On a single-node k3d cluster with 2 replicas of each service, k6 sent 200 RPS through the ingress.
+`invariants` was clean after every run.
+
+| Experiment | Result |
+|---|---|
+| Rolling restart of payments, antifraud, ledger | **0 failed** of 71 970. Without the preStop sleep: 204 failed |
+| Postgres primary pod deleted | Replica promoted in 7–23 s; requests failed only during the switch (about 16 s). This took two fixes: a 5 s smart-shutdown window instead of CloudNativePG's 180 s, and a 3 s connect timeout. Without the timeout, a dial to the deleted primary hung for about 2 minutes |
+| Vault's card key rotated under traffic | 12 043 cards re-encrypted; **0 failed** |
+
+### Autoscaling
+
+The stage 11 ramp (50 → 600 RPS) ran on the cluster twice: with fixed replicas, and with HPA
+(payments, antifraud, vault on CPU) plus KEDA (ledger, billing, webhooks on Kafka lag). PgBouncer
+sat in front of Postgres both times.
+
+| | Fixed replicas | Autoscaling |
+|---|---|---|
+| First target missed at | ~210 RPS | ~210 RPS |
+| Failed requests over the ramp | 21.5 % | 16.3 % |
+| Back at minimum replicas after the load | — | 7 min |
+
+**Autoscaling did not move the knee.** The limit was PgBouncer's 12 server connections for the
+payments database: all were busy and 17 clients waited. Adding payments pods only added clients
+to that queue. Postgres itself used 1.4 cores.
+
+**KEDA after a stall.** The ledger was held at 0 replicas for 2 minutes under 200 RPS, falling
+23 314 records behind. KEDA scaled it to 4 replicas, and it caught up in 31 s with every posting
+booked once.
+
 ### Hypotheses
 
 Each feature that claims a business effect was stated as a hypothesis first. Results are written
@@ -128,6 +159,8 @@ down when they fail too.
 | H3 | A distinct-cards velocity rule blocks 90 % of card testing with under 0.5 % false positives | **Rejected:** recall 80 %, false positives 5.4 %. A per-device limit lets the first N cards of every burst through. A per-IP limit declines everyone behind a shared office IP |
 | H6 | Snapshots do not pay off at payment stream lengths | **Confirmed:** a write reads 6 events at p99; a snapshot only wins above about 30. Snapshots stay off |
 | H7 | Bank breakers keep approval and p99 through a one-bank outage | **Confirmed only for a bank that does not answer:** approval 72.4 % → 98.6 %, p99 3.96 s → 0.46 s. Failover already handles fast failures, and the bulkhead handles slow banks |
+| H8 | Rolling updates lose no requests with readiness, preStop and a graceful drain | **Confirmed:** 0 failed with the 5 s preStop; 204 failed without it |
+| H9 | Autoscaling moves the knee until Postgres's CPU limits it | **Rejected:** the knee stayed at ~210 RPS. The limit was the pooler's server connections, not Postgres's CPU |
 | H2, H4, H5 | Retry timing by decline reason; shadow mode for new rules; 3DS only on risky payments | Mechanisms and dashboard panels are built; not evaluated yet |
 
 ## Run locally
@@ -154,3 +187,45 @@ make down
 | Prometheus | http://localhost:19090 |
 | Jaeger | http://localhost:16686 |
 | kafka-ui | http://localhost:18090 |
+
+## Run on Kubernetes
+
+The same images run on a local single-node k3d cluster. Requirements: k3d, helm, kubectl.
+
+```bash
+make k8s-up                      # cluster, operators, Postgres, Kafka, monitoring, services (~5 min from zero)
+make k8s-smoke                   # payment, refund, renewal, erasure, antifraud fail policy, invariants
+make k8s-experiment EXP=rollout  # or pg-failover, rekey; under 200 RPS of k6
+make k8s-load SCENARIO=ramp      # k6 on the cluster, then a table per minute: RPS, p99s, replicas, Postgres CPU
+make k8s-lint                    # helm lint + kubeconform
+make k8s-down
+```
+
+**What runs where:**
+- **Postgres: CloudNativePG**, a primary and a streaming replica.
+  - Every service has its own role, and `pg_hba` lets that role reach only its own database, over
+    TLS only.
+  - In compose this isolation was a code rule; here the database enforces it.
+- **Kafka: Strimzi** in KRaft mode. Topics and DLQs are `KafkaTopic` resources.
+- **Services: one Helm chart.** Every service is an entry in `values.yaml`.
+  - Each pod runs as non-root on a read-only root filesystem, without a service account token.
+  - Probes: `/healthz` for startup and liveness, `/readyz` for readiness.
+  - Rollouts: `maxUnavailable: 0`. A 5 s `preStop` lets Traefik and kube-proxy drop the pod
+    before SIGTERM starts the 25 s drain.
+- **Autoscaling:**
+  - HPA on CPU for payments, antifraud and vault; KEDA on Kafka consumer lag for ledger, billing
+    and webhooks.
+  - Services reach Postgres through PgBouncer in transaction mode; migrations connect directly.
+  - `helm template` fails if every service at its maximum replicas would open more connections
+    than PgBouncer or Postgres accepts.
+- **Migrations run as Helm pre-upgrade Jobs.** A failed migration stops the release before any
+  pod changes.
+- **Keys** are generated into Kubernetes Secrets on the first install and never written to disk.
+  `vault rekey` rotates the card master key under traffic: `scripts/k8s-rekey.sh`.
+
+| What | URL |
+|---|---|
+| Console | http://console.localhost:18000 |
+| payments API | http://api.localhost:18000 |
+| Grafana | http://grafana.localhost:18000 |
+| Prometheus | http://prometheus.localhost:18000 |

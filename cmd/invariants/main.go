@@ -43,7 +43,7 @@ func run(ctx context.Context, server, bankSim string, stuck, lag, settle time.Du
 	}()
 	for _, db := range []string{"payments", "ledger", "billing", "antifraud", "disputes", "settlement"} {
 		// Two connections per database: the checker runs next to a loaded stack.
-		p, err := pgxpool.New(ctx, strings.TrimRight(server, "/")+"/"+db+"?sslmode=disable&pool_max_conns=2")
+		p, err := pgxpool.New(ctx, strings.TrimRight(server, "/")+"/"+db+"?sslmode=prefer&pool_max_conns=2")
 		if err != nil {
 			return false, fmt.Errorf("%s: %w", db, err)
 		}

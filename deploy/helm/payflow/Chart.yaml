@@ -1,0 +1,5 @@
+apiVersion: v2
+name: payflow
+description: PayFlow's services; every service is an entry in values, not a copy of a template
+type: application
+version: 0.1.0

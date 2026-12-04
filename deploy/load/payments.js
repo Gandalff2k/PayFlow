@@ -11,6 +11,8 @@ const paymentsURLs = (__ENV.PAYMENTS_URLS || "http://payments-1:8080,http://paym
 const vaultURL = __ENV.VAULT_URL || "http://vault:8080";
 const merchant = __ENV.MERCHANT || "m_load";
 const cards = Number(__ENV.CARDS || 2000);
+// Through an ingress: the URL is the ingress, the Host header picks the service (stage 12).
+const host = __ENV.PAYMENTS_HOST;
 
 const shapes = {
   steady: { executor: "constant-arrival-rate", rate: 200, timeUnit: "1s", duration: "10m", preAllocatedVUs: 400, maxVUs: 1500 },
@@ -79,7 +81,10 @@ export default function (data) {
   last = req;
   const url = paymentsURLs[__ITER % paymentsURLs.length];
   const res = http.post(`${url}/v1/payments`, req.body, {
-    headers: { "Content-Type": "application/json", "X-Merchant-Id": merchant, "Idempotency-Key": req.key },
+    headers: Object.assign(
+      { "Content-Type": "application/json", "X-Merchant-Id": merchant, "Idempotency-Key": req.key },
+      host ? { Host: host } : {},
+    ),
     tags: { name: "create" },
     timeout: "20s",
     responseCallback: http.expectedStatuses(200, 201, 202, 409),
