@@ -139,7 +139,7 @@ func loadSettings() (settings, error) {
 	s.snapshotEvery, err = config.Int("PAYMENTS_SNAPSHOT_EVERY", 0)
 	collect(err)
 	s.guard.Breakers = config.String("BANK_BREAKERS", "on") != "off"
-	s.guard.Window, err = config.Duration("BREAKER_WINDOW", 10*time.Second)
+	s.guard.Window, err = config.Duration("BREAKER_WINDOW", 5*time.Second)
 	collect(err)
 	minCalls, err := config.Int("BREAKER_MIN_CALLS", 10)
 	collect(err)

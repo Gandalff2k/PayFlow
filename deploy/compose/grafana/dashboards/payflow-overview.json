@@ -2160,7 +2160,7 @@
           "placement": "bottom"
         }
       },
-      "description": "From the record's append to Kafka to its handler returning. The SDD target for the ledger is under 2 s."
+      "description": "From the record's append to Kafka to its handler returning. The target for the ledger is under 2 s."
     },
     {
       "type": "timeseries",

@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-// The event store is append-only; SealLegacy is the one exception (stage 10, decision 3). Tests
+// The event store is append-only; SealLegacy is the one exception. Tests
 // may rewrite events to build legacy data.
 func TestOnlySealLegacyRewritesEvents(t *testing.T) {
 	rewrite := regexp.MustCompile(`(?i)(UPDATE\s+events\b|DELETE\s+FROM\s+events\b)`)

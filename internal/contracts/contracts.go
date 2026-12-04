@@ -1,5 +1,5 @@
-// Package contracts holds integration event types shared by producers and consumers. The source
-// of truth is docs/events.md; change it first.
+// Package contracts holds integration event types shared by producers and consumers. A change here
+// changes the contract for every consumer: add fields, never rename or retype them.
 package contracts
 
 import (
