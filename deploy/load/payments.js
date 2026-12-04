@@ -27,8 +27,9 @@ const shapes = {
 
 export const options = {
   setupTimeout: "5m",
+  summaryTrendStats: ["avg", "med", "p(90)", "p(95)", "p(99)", "max"],
   scenarios: { payments: shapes[scenario] },
-  // The SDD targets: p99 under 4 s and almost no errors. A declined payment is an answer, not an
+  // The targets: p99 under 4 s and almost no errors. A declined payment is an answer, not an
   // error: only 5xx, timeouts and connection errors count.
   thresholds: scenario === "chaos" ? {} : {
     "http_req_duration{name:create}": ["p(99)<4000"],
@@ -57,7 +58,9 @@ export function setup() {
     if (res.status === 201 || res.status === 200) tokens.push(res.json("token"));
   }
   if (tokens.length < cards / 2) throw new Error(`vault tokenized only ${tokens.length} cards`);
-  return { tokens };
+  // A run id in every key: a second run of the same scenario on the same stack must not replay
+  // the first run's keys with other bodies (422 idempotency_key_reused).
+  return { tokens, run: Date.now().toString(36) };
 }
 
 // The previous request of this VU, so a replay sends the same key with the same body.
@@ -69,7 +72,7 @@ export default function (data) {
   if (!req || Math.random() >= 0.01) {
     const token = data.tokens[Math.floor(Math.random() * data.tokens.length)];
     req = {
-      key: `${scenario}-${__VU}-${__ITER}`,
+      key: `${scenario}-${data.run}-${__VU}-${__ITER}`,
       body: JSON.stringify({ amount: { minor: 500 + Math.floor(Math.random() * 9500), currency: "USD" }, card_token: token }),
     };
   }

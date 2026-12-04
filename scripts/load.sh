@@ -16,7 +16,7 @@ print("%.4g" % float(r[0]["value"][1]) if r else "n/a")'
 
 start=$(date +%s)
 k6_status=0
-"${compose[@]}" --profile load run --rm -e SCENARIO="$scenario" -e DURATION="${DURATION:-}" -e RATE="${RATE:-}" k6 || k6_status=$?
+"${compose[@]}" --profile load run --rm --no-deps -e SCENARIO="$scenario" -e DURATION="${DURATION:-}" -e RATE="${RATE:-}" k6 || k6_status=$?
 secs=$(($(date +%s) - start))
 w="${secs}s"
 

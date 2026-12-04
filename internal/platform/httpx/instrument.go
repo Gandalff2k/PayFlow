@@ -14,9 +14,11 @@ import (
 // every request a correlation slot for its logs.
 func Instrument(next http.Handler, reg prometheus.Registerer) http.Handler {
 	duration := prometheus.NewHistogramVec(prometheus.HistogramOpts{
-		Name:    "http_request_duration_seconds",
-		Help:    "HTTP request duration by route pattern, method and status code.",
-		Buckets: prometheus.DefBuckets,
+		Name: "http_request_duration_seconds",
+		Help: "HTTP request duration by route pattern, method and status code.",
+		// The default buckets jump from 2.5 s to 5 s, so a p99 against the 4 s target of
+		// POST /v1/payments could not be told (stage 11's bank-slow run read "4.9 s").
+		Buckets: []float64{.005, .01, .025, .05, .1, .25, .5, 1, 1.5, 2, 2.5, 3, 4, 5, 7.5, 10},
 	}, []string{"route", "method", "code"})
 	reg.MustRegister(duration)
 

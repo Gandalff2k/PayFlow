@@ -31,9 +31,10 @@ print("%.4g" % float(r[0]["value"][1]) if r else "n/a")'
 # the last SECONDS.
 window() {
   local w="$1s"
-  printf 'approved %s · p99 %ss · 5xx/s %s · attempts/s a=%s b=%s c=%s · skipped/s %s' \
+  printf 'approved %s · p99 %ss · over 4 s %s · 5xx/s %s · attempts/s a=%s b=%s c=%s · skipped/s %s' \
     "$(promq "sum(increase(payments_requests_total{endpoint=\"create_payment\",outcome=\"captured\"}[${w}])) / sum(increase(payments_requests_total{endpoint=\"create_payment\"}[${w}]))")" \
     "$(promq "histogram_quantile(0.99, sum by (le) (rate(http_request_duration_seconds_bucket{job=\"payments\",route=\"POST /v1/payments\"}[${w}])))")" \
+    "$(promq "1 - sum(rate(http_request_duration_seconds_bucket{job=\"payments\",route=\"POST /v1/payments\",le=\"4.0\"}[${w}])) / sum(rate(http_request_duration_seconds_count{job=\"payments\",route=\"POST /v1/payments\"}[${w}]))")" \
     "$(promq "sum(rate(http_request_duration_seconds_count{job=\"payments\",route=\"POST /v1/payments\",code=~\"5..\"}[${w}]))")" \
     "$(promq "sum(rate(payments_attempts_total{bank=\"bank_a\"}[${w}]))")" \
     "$(promq "sum(rate(payments_attempts_total{bank=\"bank_b\"}[${w}]))")" \
@@ -91,7 +92,7 @@ held() {
 
 breaker_a() { curl -fsS "http://localhost:$1/metrics" 2>/dev/null | awk '$1 == "payments_breaker_state{target=\"bank_a\"}" {printf "%d", $2}'; }
 
-# watch_fault EXP SECONDS: lasts the fault, and measures what the spec expects of it: how soon
+# watch_fault EXP SECONDS: lasts the fault, and measures what it should show: how soon
 # bank_a's breaker opens on each replica, or whether readiness reports a Postgres that is down.
 watch_fault() {
   local exp=$1 secs=$2 start now open1="" open2="" ready=""
@@ -121,7 +122,9 @@ experiment() {
   fault=$(held "$exp")
   local total=$((steady + fault + recover + 30))
   echo "== ${exp}: ${rate}/s for ${total}s (steady ${steady}s, fault ${fault}s, recovery ${recover}s) =="
-  "${compose[@]}" --profile load run --rm -e SCENARIO=chaos -e RATE="$rate" -e DURATION="${total}s" k6 \
+  # --no-deps: the stack is up; run would otherwise recreate payments from compose's defaults,
+  # dropping a BANK_BREAKERS=off given to chaos-up.
+  "${compose[@]}" --profile load run --rm --no-deps -e SCENARIO=chaos -e RATE="$rate" -e DURATION="${total}s" k6 \
     >"${TMPDIR:-/tmp}/chaos-${exp}-k6.log" 2>&1 &
   local k6=$!
   sleep "$((steady + 20))" # k6 setup tokenizes cards for about 20 s

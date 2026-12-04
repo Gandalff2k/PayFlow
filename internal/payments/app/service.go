@@ -437,7 +437,7 @@ func (s *Service) nextBank(currency money.Currency, tried []string) (string, boo
 		if !ok {
 			return "", false
 		}
-		if s.cfg.Guard.Available(name) {
+		if !s.cfg.Guard.Skip(name) {
 			return name, true
 		}
 		skip = append(skip, name)

@@ -48,7 +48,7 @@ func NewGuard(cfg GuardConfig, banks []string, reg prometheus.Registerer) *Guard
 			Name: "payments_breaker_transitions_total", Help: "Breaker state changes per target.",
 		}, []string{"target", "to"}),
 		skipped: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "payments_bank_skipped_total", Help: "Banks skipped without a call: breaker open or bulkhead full.",
+			Name: "payments_bank_skipped_total", Help: "Banks passed over without a call: breaker open or probing, bulkhead full.",
 		}, []string{"bank", "reason"}),
 		inFlight: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "payments_bank_in_flight", Help: "Charges in flight per bank in this replica.",
@@ -89,24 +89,36 @@ func (g *Guard) breaker(target string, enforce bool) *gobreaker.TwoStepCircuitBr
 }
 
 // Available says whether a payment should pick the bank now: its breaker lets calls through and
-// its bulkhead has room. It reserves nothing; Acquire, at the call, decides.
-func (g *Guard) Available(bankName string) bool {
+// its bulkhead has room. It reserves nothing; AcquireBank, at the call, decides.
+func (g *Guard) Available(bankName string) bool { return g.unavailable(bankName) == "" }
+
+// Skip is Available for a payment choosing a bank: a bank it passes over is counted as skipped.
+func (g *Guard) Skip(bankName string) bool {
+	reason := g.unavailable(bankName)
+	if reason != "" {
+		g.skipped.WithLabelValues(bankName, reason).Inc()
+	}
+	return reason != ""
+}
+
+// unavailable is why the bank should not be picked now ("open", "probing", "full"), or "".
+func (g *Guard) unavailable(bankName string) string {
 	if b, ok := g.banks[bankName]; ok {
 		switch b.State() {
 		case gobreaker.StateOpen:
-			return false
+			return "open"
 		case gobreaker.StateHalfOpen:
 			// One probe at a time; the others skip the bank instead of being refused at the call.
 			if b.Counts().Requests > 0 {
-				return false
+				return "probing"
 			}
 		case gobreaker.StateClosed:
 		}
 	}
 	if slots, ok := g.slots[bankName]; ok && len(slots) == cap(slots) {
-		return false
+		return "full"
 	}
-	return true
+	return ""
 }
 
 // AcquireBank takes a bulkhead slot and the breaker's permission for one charge. done reports

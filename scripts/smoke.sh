@@ -3,7 +3,8 @@
 # shutdown, tears down.
 set -euo pipefail
 
-compose=(docker compose -f deploy/compose/compose.yaml)
+# smoke.yaml shortens the simulators' clocks (settlement periods, dispute decisions) for this run.
+compose=(docker compose -f deploy/compose/compose.yaml -f deploy/compose/smoke.yaml)
 replicas=("payments-1:18081" "payments-2:18082" "ledger-1:18083" "ledger-2:18084" "billing-1:18085" "billing-2:18086"
   "webhooks-1:18087" "webhooks-2:18088" "bank-sim:18089" "merchant-sim:18091" "console:18080"
   "antifraud-1:18092" "antifraud-2:18093" "trafficgen:18094" "vault:18095" "disputes-1:18096" "disputes-2:18097"
@@ -11,6 +12,9 @@ replicas=("payments-1:18081" "payments-2:18082" "ledger-1:18083" "ledger-2:18084
 
 cleanup() { "${compose[@]}" down -v --remove-orphans >/dev/null 2>&1 || true; }
 trap cleanup EXIT
+
+# Every line carries the seconds since the start, so a slow section shows where the time goes.
+exec > >(while IFS= read -r line; do printf '[%4ds] %s\n' "$SECONDS" "$line"; done) 2>&1
 
 "${compose[@]}" up -d --build --wait
 
@@ -947,13 +951,9 @@ for db in payments billing antifraud ledger webhooks vault disputes settlement; 
 done
 vault_cards=$("${compose[@]}" exec -T postgres psql -U payflow -d vault -Atc "select count(*) from cards")
 (( vault_cards > 100 )) || { echo "vault holds only ${vault_cards} cards after trafficgen" >&2; exit 1; }
-topics=$("${compose[@]}" exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list | grep -v '^__')
-kafka_hits=0
-for topic in $topics; do
-  n=$("${compose[@]}" exec -T kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 \
-    --topic "$topic" --from-beginning --timeout-ms 4000 2>/dev/null | pan_hits)
-  kafka_hits=$((kafka_hits + n))
-done
+# One consumer over every topic but Kafka's own: it stops once nothing arrives for 6 s.
+kafka_hits=$("${compose[@]}" exec -T kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 \
+  --include '^[^_].*' --from-beginning --timeout-ms 6000 2>/dev/null | pan_hits)
 (( kafka_hits == 0 )) || { echo "${kafka_hits} Kafka messages with a card number" >&2; exit 1; }
 log_hits=$("${compose[@]}" logs --no-color 2>&1 | pan_hits)
 (( log_hits == 0 )) || { echo "${log_hits} log lines with a card number" >&2; exit 1; }

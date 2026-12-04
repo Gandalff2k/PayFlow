@@ -1,0 +1,17 @@
+# Shorter simulator clocks for make smoke: the smoke waits for events, not for a fixed time, so
+# these only make it finish sooner. make up and make demo keep compose.yaml's clocks.
+services:
+  bank-sim:
+    environment:
+      SETTLEMENT_PERIOD: 30s
+      FILE_DELAY: 3s
+      DISPUTE_DECISION_DELAY: 5s
+      CHARGEBACK_DELAY: 10s
+  settlement-1: &settlement
+    environment:
+      SETTLEMENT_PERIOD: 30s
+      FILE_DELAY: 3s
+      # Stage 7 starts payout runs itself. A scheduled run would pay out merchants whose balances
+      # other sections still check, at a moment that depends on the clock.
+      PAYOUT_INTERVAL: 24h
+  settlement-2: *settlement
