@@ -76,6 +76,7 @@ spec:
     - {name: grpc, port: {{ . }}, targetPort: grpc}
 ---
 {{- end }}
+{{- if $.Values.monitoring.enabled }}
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
@@ -89,6 +90,7 @@ spec:
     # so the compose dashboard's queries work unchanged.
     - {port: http, path: /metrics, interval: 5s, honorLabels: true}
 ---
+{{- end }}
 {{- if gt (int $svc.replicas) 1 }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget

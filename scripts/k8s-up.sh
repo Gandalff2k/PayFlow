@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # The whole stack on a local k3d cluster, from zero or over a running one:
 # cluster, operators, monitoring, Secrets, images, the platform chart, then the services chart.
+# K8S_PROFILE=ci fits a 4-vCPU GitHub runner: no monitoring stack, one Postgres instance, smaller
+# requests (deploy/k8s/ci-*.yaml).
 set -euo pipefail
 
 cluster=payflow
@@ -10,6 +12,13 @@ strimzi_chart=1.3.1
 monitoring_chart=94.4.2 # kube-prometheus-stack
 keda_chart=2.21.1
 autoscale=${AUTOSCALE:-1}
+profile=${K8S_PROFILE:-laptop}
+platform_values=() payflow_values=()
+case "$profile" in
+  laptop) ;;
+  ci) platform_values=(-f deploy/k8s/ci-platform.yaml) payflow_values=(-f deploy/k8s/ci-payflow.yaml) ;;
+  *) echo "K8S_PROFILE is laptop or ci" >&2; exit 2 ;;
+esac
 images=(payments ledger billing webhooks antifraud vault disputes settlement bank-sim merchant-sim trafficgen console)
 
 for tool in k3d helm kubectl docker; do
@@ -38,8 +47,10 @@ helm upgrade --install strimzi strimzi/strimzi-kafka-operator --version "$strimz
   -n strimzi --create-namespace --set 'watchNamespaces={payflow-platform}' --wait >/dev/null
 ./scripts/k8s-secrets.sh
 helm upgrade --install keda kedacore/keda --version "$keda_chart" -n keda --create-namespace --wait >/dev/null
-helm upgrade --install monitoring prometheus-community/kube-prometheus-stack --version "$monitoring_chart" \
-  -n payflow-platform -f deploy/k8s/monitoring.yaml --wait --timeout 10m >/dev/null
+if [[ $profile == laptop ]]; then
+  helm upgrade --install monitoring prometheus-community/kube-prometheus-stack --version "$monitoring_chart" \
+    -n payflow-platform -f deploy/k8s/monitoring.yaml --wait --timeout 10m >/dev/null
+fi
 
 step images
 docker compose -f deploy/compose/compose.yaml build --quiet
@@ -52,8 +63,10 @@ for image in "${images[@]}"; do
 done
 
 step "platform: Postgres, Kafka, Redis"
-helm upgrade --install platform deploy/helm/platform -n payflow-platform >/dev/null
-kubectl -n payflow-platform wait cluster/pg --for=condition=Ready --timeout=5m
+helm upgrade --install platform deploy/helm/platform -n payflow-platform "${platform_values[@]}" >/dev/null
+# The primary is enough for the services. A replica joins by pg_basebackup, which waits for a spread
+# checkpoint on the primary (up to 4.5 min); it catches up in the background.
+timeout 300 bash -c 'until (($(kubectl -n payflow-platform get cluster pg -o jsonpath="{.status.readyInstances}" 2>/dev/null || echo 0) >= 1)); do sleep 2; done'
 timeout 120 bash -c 'until kubectl -n payflow-platform get deploy pg-pooler-rw >/dev/null 2>&1; do sleep 2; done'
 kubectl -n payflow-platform rollout status deploy/pg-pooler-rw --timeout=3m >/dev/null
 kubectl -n payflow-platform wait kafka/kafka --for=condition=Ready --timeout=5m
@@ -61,14 +74,16 @@ kubectl -n payflow-platform wait kafkatopic --all --for=condition=Ready --timeou
 # A Database can be reconciled before its role exists; the operator retries it.
 kubectl -n payflow-platform wait database --all --for=jsonpath='{.status.applied}'=true --timeout=2m >/dev/null
 
-# The compose dashboard, one JSON for both; Grafana's sidecar loads labelled ConfigMaps.
-kubectl -n payflow-platform create configmap payflow-dashboard \
-  --from-file=deploy/compose/grafana/dashboards/payflow-overview.json --dry-run=client -o yaml |
-  kubectl label --local -f - grafana_dashboard=1 -o yaml | kubectl apply -f - >/dev/null
+if [[ $profile == laptop ]]; then
+  # The compose dashboard, one JSON for both; Grafana's sidecar loads labelled ConfigMaps.
+  kubectl -n payflow-platform create configmap payflow-dashboard \
+    --from-file=deploy/compose/grafana/dashboards/payflow-overview.json --dry-run=client -o yaml |
+    kubectl label --local -f - grafana_dashboard=1 -o yaml | kubectl apply -f - >/dev/null
+fi
 
 step "services"
 if [[ $autoscale == 0 ]]; then tags+=(--set autoscaling.enabled=false); fi
-helm upgrade --install payflow deploy/helm/payflow -n payflow "${tags[@]}" --wait --timeout 5m >/dev/null
+helm upgrade --install payflow deploy/helm/payflow -n payflow "${payflow_values[@]}" "${tags[@]}" --wait --timeout 5m >/dev/null
 kubectl -n payflow get deploy
 
 step done

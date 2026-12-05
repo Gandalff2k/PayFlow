@@ -1,5 +1,7 @@
 # PayFlow
 
+[![ci](https://github.com/Gandalff2k/PayFlow/actions/workflows/ci.yml/badge.svg)](https://github.com/Gandalff2k/PayFlow/actions/workflows/ci.yml)
+
 A small-scale payment orchestration platform in Go, built to work through the failure modes that
 matter in payments. It covers:
 - one-time payments and subscriptions;
@@ -190,7 +192,9 @@ make down
 
 ## Run on Kubernetes
 
-The same images run on a local single-node k3d cluster. Requirements: k3d, helm, kubectl.
+The same images run on a local single-node k3d cluster. Requirements: Docker, and k3d, helm,
+kubectl, kubeconform at the pinned versions: `make k8s-tools` installs them into `~/.local/bin`,
+each checked against its release's sha256.
 
 ```bash
 make k8s-up                      # cluster, operators, Postgres, Kafka, monitoring, services (~5 min from zero)
@@ -229,3 +233,25 @@ make k8s-down
 | payments API | http://api.localhost:18000 |
 | Grafana | http://grafana.localhost:18000 |
 | Prometheus | http://prometheus.localhost:18000 |
+
+## CI
+
+Every pull request and every push to `main` runs `.github/workflows/ci.yml`:
+- **lint** (golangci-lint, `make k8s-lint`), **test** (`-race`), **integration** (testcontainers),
+  **proto** (generated code current, no breaking change against `main`);
+- then, in parallel:
+  - **smoke:** the compose stack and every flow;
+  - **e2e:** a fresh k3d cluster in the runner, `K8S_PROFILE=ci make k8s-up`, then
+    `make k8s-smoke`. The CI profile fits the runner's 4 vCPUs: no monitoring stack, one Postgres
+    instance, smaller requests; operators, PgBouncer, KEDA, two replicas and the migration hooks
+    stay. A failed run uploads the cluster's state (pods, events, logs) as an artifact.
+- **publish,** on `main` and `v*` tags only, after both: the images e2e ran are pushed to
+  `ghcr.io/gandalff2k/payflow-<service>`, tagged `sha-<7>`, `main`, and on a tag the version and
+  `latest`. A pull request never touches GHCR.
+
+The published images on the cluster, instead of local builds:
+
+```bash
+helm upgrade --install payflow deploy/helm/payflow -n payflow \
+  --set image.registry=ghcr.io/gandalff2k --set image.namePrefix=payflow- --set image.tag=sha-<7>
+```

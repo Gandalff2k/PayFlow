@@ -59,3 +59,7 @@ pooler:
   defaultPoolSize: 6
   # pgx prepares every statement; PgBouncer tracks them per server connection in transaction mode.
   maxPreparedStatements: 200
+
+# PodMonitors for kube-prometheus-stack; off in CI's profile, which installs no Prometheus.
+monitoring:
+  enabled: true

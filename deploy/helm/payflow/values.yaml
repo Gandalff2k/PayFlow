@@ -1,5 +1,7 @@
 image:
   registry: payflow-registry:5000
+  # <registry>/<namePrefix><service>; the images CI publishes are ghcr.io/gandalff2k/payflow-<service>.
+  namePrefix: payflow/
   tag: dev
   # Per service, set by make k8s-up to the image's content id: a rebuilt service rolls out, an
   # unchanged one keeps its pods.
@@ -29,6 +31,10 @@ autoscaling:
   # Scale out at most doubling every 30 s; scale in one pod a minute after 5 minutes of calm, so a
   # ramp's dips do not make it flap.
   scaleDownWindowSeconds: 300
+
+# ServiceMonitors for kube-prometheus-stack; off in CI's profile, which installs no Prometheus.
+monitoring:
+  enabled: true
 
 ingress:
   # Traefik in k3s; k3d maps it to http://<host>.localhost:18000.

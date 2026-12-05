@@ -1,7 +1,7 @@
 COMPOSE := docker compose -f deploy/compose/compose.yaml
 
 .PHONY: build lint test test-integration test-integration-pgbouncer up down clean logs smoke proto demo demo-stop fraud-report invariants load chaos chaos-up \
-	k8s-up k8s-down k8s-lint k8s-smoke k8s-experiment k8s-load
+	k8s-tools k8s-up k8s-down k8s-lint k8s-smoke k8s-experiment k8s-load
 
 build:
 	go build ./...
@@ -66,9 +66,14 @@ chaos:
 	EXP=$(or $(EXP),all) ./scripts/chaos.sh
 
 # A local k3d cluster with the whole stack: operators, Postgres, Kafka, monitoring, services.
+# K8S_PROFILE=ci is CI's e2e cluster: no monitoring, one Postgres instance, small requests.
 # AUTOSCALE=0 keeps every service at fixed replicas (the baseline of the stage 13 ramp).
 k8s-up:
 	./scripts/k8s-up.sh
+
+# k3d, helm, kubectl, kubeconform at pinned versions, sha256-checked, into ~/.local/bin.
+k8s-tools:
+	./scripts/k8s-tools.sh
 
 k8s-down:
 	k3d cluster delete payflow
@@ -79,6 +84,8 @@ k8s-lint:
 	helm lint deploy/helm/platform deploy/helm/payflow
 	helm template platform deploy/helm/platform | kubeconform -strict -summary -ignore-missing-schemas
 	helm template payflow deploy/helm/payflow | kubeconform -strict -summary -ignore-missing-schemas
+	helm template platform deploy/helm/platform -f deploy/k8s/ci-platform.yaml | kubeconform -strict -summary -ignore-missing-schemas
+	helm template payflow deploy/helm/payflow -f deploy/k8s/ci-payflow.yaml | kubeconform -strict -summary -ignore-missing-schemas
 
 k8s-smoke:
 	./scripts/k8s-smoke.sh

@@ -1,0 +1,23 @@
+# K8S_PROFILE=ci: the services chart on a 4-vCPU GitHub runner. Requests are scheduling hints for
+# the e2e cluster, which carries no load; replicas, probes, hooks and autoscalers are unchanged.
+monitoring:
+  enabled: false
+defaults:
+  resources:
+    requests: {cpu: 20m}
+services:
+  payments:
+    resources:
+      requests: {cpu: 100m}
+  antifraud:
+    resources:
+      requests: {cpu: 100m}
+  vault:
+    resources:
+      requests: {cpu: 20m}
+  bank-sim:
+    resources:
+      requests: {cpu: 20m}
+  merchant-sim:
+    resources:
+      requests: {cpu: 20m}

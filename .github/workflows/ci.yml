@@ -3,6 +3,7 @@ name: ci
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
 
 permissions:
@@ -19,6 +20,8 @@ jobs:
       - uses: golangci/golangci-lint-action@v9
         with:
           version: v2.15.0
+      - run: ./scripts/k8s-tools.sh && echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - run: make k8s-lint
 
   test:
     runs-on: ubuntu-latest
@@ -63,3 +66,54 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: make smoke
+
+  # The same images on a fresh k3d cluster in the runner, sized by K8S_PROFILE=ci for its 4 vCPUs.
+  e2e:
+    needs: [lint, test, integration, proto]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - run: ./scripts/k8s-tools.sh && echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - run: K8S_PROFILE=ci make k8s-up
+      - run: make k8s-smoke
+      - if: failure()
+        run: ./scripts/k8s-dump.sh e2e-state
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-state
+          path: e2e-state
+      # publish pushes these exact images, not a rebuild.
+      - if: github.event_name == 'push'
+        run: docker save $(docker images --format '{{.Repository}}:{{.Tag}}' --filter 'reference=payflow/*:dev') | gzip -1 > images.tar.gz
+      - if: github.event_name == 'push'
+        uses: actions/upload-artifact@v4
+        with:
+          name: images
+          path: images.tar.gz
+          retention-days: 1
+          compression-level: 0
+
+  publish:
+    needs: [e2e, smoke]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          name: images
+      - run: gunzip -c images.tar.gz | docker load
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: ./scripts/ghcr-publish.sh

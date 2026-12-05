@@ -29,6 +29,10 @@ window() {
 }
 restarts() { kubectl -n payflow get pods -o jsonpath='{range .items[*]}{.status.containerStatuses[0].restartCount}{"\n"}{end}' | awk '{s+=$1} END {print s+0}'; }
 
+# Right after make k8s-up the replica may still be joining.
+if [[ $exp == pg-failover ]]; then
+  kubectl -n payflow-platform wait cluster/pg --for=condition=Ready --timeout=6m >/dev/null
+fi
 echo "== ${exp}: k6 at ${rate}/s for ${duration} through Traefik =="
 k6_start chaos "$rate" "$duration"
 sleep "$steady"

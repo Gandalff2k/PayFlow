@@ -11,7 +11,7 @@ app.kubernetes.io/part-of: payflow
 
 {{/* The container: image, env, Secrets. Shared by the Deployment and the migration Job. */}}
 {{- define "payflow.container" -}}
-image: {{ .root.Values.image.registry }}/payflow/{{ .name }}:{{ index .root.Values.image.tags .name | default .root.Values.image.tag }}
+image: {{ .root.Values.image.registry }}/{{ .root.Values.image.namePrefix }}{{ .name }}:{{ index .root.Values.image.tags .name | default .root.Values.image.tag }}
 imagePullPolicy: {{ .root.Values.image.pullPolicy }}
 env:
   {{- with .svc.database }}
