@@ -710,6 +710,26 @@ func TestIssuerStepUp(t *testing.T) {
 	}
 }
 
+func TestIssuerStepUpAfterTimeoutOrInquiryIsFinal(t *testing.T) {
+	cases := map[string]func(Payment) Payment{
+		"timed out": func(p Payment) Payment { return mustDecide(t, p, RecordTimeout{AttemptID: p.Attempt().ID}) },
+		"inquired": func(p Payment) Payment {
+			return mustDecide(t, p, RecordInquiry{AttemptID: p.Attempt().ID, Result: "unknown"})
+		},
+	}
+	for name, before := range cases {
+		t.Run(name, func(t *testing.T) {
+			p := newPayment(t, 1000)
+			p.Initiator = InitiatorCustomer
+			p = before(p)
+			p = mustDecide(t, p, RecordDecline{AttemptID: p.Attempt().ID, Code: CodeAuthenticationRequired, StepUp: &Challenge{ID: "ch_late"}})
+			if p.Status != StatusDeclined || p.Decline.Code != CodeAuthenticationRequired || p.Authentication != nil || len(p.Attempts) != 1 {
+				t.Fatalf("the customer has left: declined without a challenge, got %+v", p)
+			}
+		})
+	}
+}
+
 func TestIssuerStepUpWithoutACS(t *testing.T) {
 	p := newPayment(t, 1000)
 	p.Initiator = InitiatorCustomer

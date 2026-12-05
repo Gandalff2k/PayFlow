@@ -14,7 +14,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
-// The head-of-key rule : a row is claimable only while no older row with the same key
+// The head-of-key rule: a row is claimable only while no older row with the same key
 // is unpublished. Event N+1 of an aggregate becomes visible only after N was acked by Kafka and
 // marked in a committed transaction, so every replica can relay at once and the first delivery
 // of each aggregate's events is still in order. A batch holds at most one row per key.

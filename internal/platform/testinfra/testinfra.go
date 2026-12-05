@@ -188,7 +188,37 @@ func (k *Kafka) NewTopic(t testing.TB, prefix string, partitions int32) string {
 	if err != nil {
 		t.Fatalf("create topic %s: %v", name, err)
 	}
+	// CreateTopic returns before the partitions have leaders; a produce in that gap waits out its
+	// timeout on a fresh broker (CI) and fails only the partitions still without one.
+	waitForLeaders(t, kadm.NewClient(cl), name, partitions)
 	return name
+}
+
+func waitForLeaders(t testing.TB, adm *kadm.Client, topic string, partitions int32) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		details, err := adm.ListTopics(t.Context(), topic)
+		if err == nil && leadersReady(details[topic], partitions) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("topic %s: partitions without a leader after 30s (last error: %v)", topic, err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func leadersReady(d kadm.TopicDetail, partitions int32) bool {
+	if d.Err != nil || len(d.Partitions) != int(partitions) {
+		return false
+	}
+	for _, p := range d.Partitions {
+		if p.Err != nil || p.Leader < 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // ReadAll consumes topic from the start until at least want records arrived, then on to the end

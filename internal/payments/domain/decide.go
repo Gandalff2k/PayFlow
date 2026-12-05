@@ -248,9 +248,12 @@ func decideDecline(p Payment, c RecordDecline) ([]Event, error) {
 	}
 	decline := Decline{Category: CategorizeDecline(c.Code), Code: c.Code, Bank: a.Bank}
 	declined := AttemptDeclined{AttemptID: a.ID, Decline: decline}
+	// After a timeout or an inquiry (a crashed attempt is inquired while still started) the time
+	// budget is spent and the customer has left with "processing", so the decline is final.
+	final := a.Status != AttemptStatusStarted || a.Inquiries > 0
 	// The issuer wants the cardholder, so another bank would answer the same: step up instead of
 	// failing over, once, and only with a cardholder present.
-	if c.Code == CodeAuthenticationRequired && p.Initiator == InitiatorCustomer && p.Authentication == nil {
+	if !final && c.Code == CodeAuthenticationRequired && p.Initiator == InitiatorCustomer && p.Authentication == nil {
 		switch {
 		case c.StepUp != nil:
 			return []Event{declined, AuthenticationRequired{Challenge: *c.StepUp, Reason: AuthReasonIssuer}}, nil
@@ -259,9 +262,7 @@ func decideDecline(p Payment, c RecordDecline) ([]Event, error) {
 			return []Event{declined, PaymentDeclined{Decline: unavailable}}, nil
 		}
 	}
-	// After a timeout or an inquiry (a crashed attempt is inquired while still started) the time
-	// budget is spent, so the decline is final.
-	if c.Next != nil && FailsOver(c.Code) && a.Status == AttemptStatusStarted && a.Inquiries == 0 {
+	if !final && c.Next != nil && FailsOver(c.Code) {
 		if slices.Contains(p.TriedBanks(), c.Next.Bank) {
 			return nil, fmt.Errorf("%w: bank %s already tried", ErrInvalidTransition, c.Next.Bank)
 		}
