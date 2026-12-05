@@ -88,7 +88,7 @@ never pays out money the bank has not paid yet.
 
 ## Measured
 
-Everything below ran on one laptop with 8 threads and 23 GiB RAM. The whole stack was in Docker
+Everything below ran on one laptop with 8 threads and 24 GiB RAM. The whole stack was in Docker
 Compose with 2 replicas of each service, and one Postgres and one Kafka shared by all of them. k6
 sent requests at a fixed arrival rate. bank-sim answers in 150 ms and declines 8% and 3% of cards on
 two of the banks, so failover is working the whole time.
@@ -99,7 +99,7 @@ two of the banks, so failover is working the whole time.
 |---|---|
 | Steady, 200 RPS for 10 min | p99 311 ms (target 4 s), 0 errors in 120 000 requests, antifraud `Check` p99 3.7 ms (target 50 ms), Kafka to ledger lag p99 24 ms, no double charges, ledger balanced |
 | Ramp, 50 → 600 RPS | 0 failed out of 291 881, knee at about 440 RPS |
-| Soak, 150 RPS | Stopped at 24 of 60 min with 214 536 payments and no errors; goroutines and memory back to baseline after the load |
+| Soak, 150 RPS | Stopped with 214 536 payments and no errors; goroutines and memory back to baseline after the load |
 
 At the knee antifraud `Check` p99 went past 50 ms and the payments connection pool started queueing,
 so p99 jumped from 0.5 s to 2.2 s, still under the 4 s target. The limit was the single Postgres at
@@ -151,22 +151,31 @@ The same 50 → 600 RPS ramp ran on the cluster twice: with fixed replicas, and 
 antifraud and vault on CPU) plus KEDA (ledger, billing and webhooks on Kafka lag). PgBouncer sat in
 front of Postgres both times.
 
-| | Fixed replicas | Autoscaling |
-|---|---|---|
-| First target missed at | ~210 RPS | ~210 RPS |
-| Failed requests over the ramp | 21.5% | 16.3% |
-| Back at minimum replicas after the load | — | 7 min |
+| | Fixed replicas | Autoscaling | Autoscaling, pooler ×2 |
+|---|---|---|---|
+| First target missed at | ~210 RPS | ~210 RPS | ~210 RPS |
+| Highest answered rate | 329 RPS | 313 RPS | 389 RPS |
+| Failed requests over the ramp | 21.5% | 16.3% | 2.9% |
+| Back at minimum replicas after the load | — | 7 min | not recorded |
 
 Autoscaling did not move the knee. The limit was PgBouncer's 12 server connections for the payments
 database: all of them were busy and 17 clients waited, so more payments pods only added clients to
 that queue while Postgres itself used 1.4 cores.
+
+The third run doubled the pooler's server connections (`default_pool_size` 6 → 12, 24 for
+payments). The top got much better: p99 stayed around 1.3–1.5 s up to 317 RPS and failures fell
+from 16.3% to 2.9%. The knee didn't move though: at 210 RPS antifraud `Check` p99 was 72 ms and
+payments p99 1.3 s, same as before, with Postgres at 1 core. I didn't record the node's CPU, so
+the next limit is a guess: the one laptop node, shared with another stack. This run also had
+tracing on, which the first two didn't, and that costs about a third more CPU.
 
 KEDA did help after a stall. The ledger was held at 0 replicas for 2 minutes under 200 RPS and fell
 23 314 records behind; KEDA scaled it to 4 replicas and it caught up in 31 s, with every posting
 booked once.
 
 The 440 RPS in compose and 210 on the cluster are not a regression, they hit different limits: the
-Postgres CPU in compose, the pooler's connections on the cluster.
+Postgres CPU in compose, the pooler's connections on the cluster (and with more connections,
+something not measured yet).
 
 ### What I expected and what happened
 
@@ -181,7 +190,9 @@ how much. The results are kept also when it didn't hold.
 | Bank breakers keep approval and p99 through one bank's outage | Only for a bank that doesn't answer: approval 72.4% → 98.6%, p99 3.96 s → 0.46 s. Fast failures are already handled by failover, slow banks by the bulkhead |
 | Rolling updates lose no requests with readiness, preStop and a graceful drain | 0 failed with the 5 s preStop, 204 without it |
 | Autoscaling moves the knee until Postgres CPU limits it | It didn't: the knee stayed at ~210 RPS because the pooler's connections ran out first |
-| Retry timing by decline reason, shadow mode for new rules, 3DS only on risky payments | Built along with their dashboard panels, not measured yet |
+| Retrying renewals by decline reason recovers 10%+ more revenue than a fixed 1/3/7 schedule | It didn't: 78.0% recovered vs 78.7%. It got there with 35% fewer retries (1.46 per recovered renewal vs 2.26) and faster (12 s vs 17 s median on the compressed clock). On this simulator the fixed schedule reaches the payday too, just later |
+| Shadow mode shows a rule's false positives before it is switched on | Mostly. For velocity rules shadow matched what happened after activation (device limit 2: 0% in both). For a rule that counts declines shadow underestimated it, 2.5% vs 3.8%, cause once active its own declines feed the counter. Either way shadow already showed it was over the 0.5% budget |
+| 3DS only on risky payments keeps conversion within reach of no 3DS and fraud under 0.1% of volume | Yes on this traffic: 93.2% conversion vs 84.6% with 3DS on everything and 94.6% without; fraud through was 0.07% of volume vs 3.3% without 3DS. The risk score was written knowing that the simulated fraudsters spend more and use several cards per device, so the split is cleaner than real fraud would give |
 
 ## Run locally
 
@@ -276,9 +287,10 @@ helm upgrade --install payflow deploy/helm/payflow -n payflow \
 
 The banks are simulated, so approval numbers show that the mechanisms work, not what real acquirers
 would do. Beyond that a production version would:
-- give payments its own Postgres and more pooler connections, since that is where both load runs
-  stopped;
-- measure retry timing, shadow mode and risk-based 3DS, which are built but not evaluated;
+- give payments its own Postgres and find what holds the cluster at 210 RPS once the pooler has
+  enough connections;
+- learn paydays per customer instead of one calendar, and evaluate risk scores on real chargebacks
+  instead of the traffic generator's labels;
 - add email reminders for failed renewals, an account updater and network tokens;
 - handle currency conversion;
 - keep card keys in a real HSM and go through PCI scope for vault;
