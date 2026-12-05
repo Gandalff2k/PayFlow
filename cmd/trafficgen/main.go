@@ -38,7 +38,7 @@ func main() {
 				trafficgen.NewStolenCards(seed),
 				trafficgen.NewSubscribers(seed),
 				trafficgen.NewFraudRing(seed),
-				// The same customers and fraudsters on a merchant that challenges every payment (H5).
+				// The same customers and fraudsters on a merchant that challenges every payment (the baseline for risk-based 3DS).
 				trafficgen.NewOnMerchant(trafficgen.NewLegit(seed), "legit_3ds", trafficgen.MerchantShop3DS),
 				trafficgen.NewOnMerchant(trafficgen.NewStolenCards(seed), "stolen_cards_3ds", trafficgen.MerchantShop3DS),
 				trafficgen.NewOnMerchant(trafficgen.NewLegit(seed), "legit_risk", trafficgen.MerchantShopRisk),

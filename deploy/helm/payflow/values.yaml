@@ -14,7 +14,7 @@ platform:
   kafka: kafka-kafka-bootstrap.payflow-platform.svc:9092
   redis: redis.payflow-platform.svc:6379
 
-# Stage 13: services reach Postgres through PgBouncer (platform chart, pooler.enabled).
+# Services reach Postgres through PgBouncer (platform chart, pooler.enabled).
 pooler:
   enabled: true
   host: pg-pooler-rw.payflow-platform.svc:5432
@@ -24,7 +24,7 @@ pooler:
 # postgres.maxConnections, minus a margin for migrations, invariants and the replica).
 postgresMaxConnections: 280
 
-# Stage 13: HPA on CPU for request-driven services, KEDA on Kafka lag for consumers. Off: every
+# HPA on CPU for request-driven services, KEDA on Kafka lag for consumers. Off: every
 # service runs its fixed replicas.
 autoscaling:
   enabled: true
@@ -69,11 +69,11 @@ services:
     kafka: true
     secrets: [payments-vault-key, pii-keys]
     ingressHost: api
-    # At 200 RPS a pod of two uses 0.21 cores (stage 12 runs): 60 % of 400m is about 230 RPS.
+    # At 200 RPS a pod of two uses 0.21 cores (measured on the cluster): 60 % of 400m is about 230 RPS.
     resources:
       requests: {cpu: 400m, memory: 128Mi}
       limits: {memory: 256Mi}
-    # DB_MAX_CONNS + DB_WORKER_MAX_CONNS: two pools since stage 11, sized by payments itself.
+    # DB_MAX_CONNS + DB_WORKER_MAX_CONNS: two pools, sized by payments itself.
     dbPool: 28
     dbPoolInURL: false
     hpa: {min: 2, max: 8, cpu: 60}

@@ -67,7 +67,7 @@ chaos:
 
 # A local k3d cluster with the whole stack: operators, Postgres, Kafka, monitoring, services.
 # K8S_PROFILE=ci is CI's e2e cluster: no monitoring, one Postgres instance, small requests.
-# AUTOSCALE=0 keeps every service at fixed replicas (the baseline of the stage 13 ramp).
+# AUTOSCALE=0 keeps every service at fixed replicas (the baseline of the autoscaling comparison).
 k8s-up:
 	./scripts/k8s-up.sh
 

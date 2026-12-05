@@ -12,7 +12,7 @@ import (
 	"github.com/Gandalff2k/PayFlow/internal/payments/app"
 )
 
-// BenchmarkLoad is H6: the load every write does, at stream lengths from a normal payment to far
+// BenchmarkLoad measures the load every write does, at stream lengths from a normal payment to far
 // beyond any seen, without a snapshot and with one taken 2 events before the end.
 //
 //	go test -tags integration -run '^$' -bench BenchmarkLoad ./internal/payments/app/

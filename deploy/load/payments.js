@@ -1,4 +1,4 @@
-// Load on the merchant API: card payments at a fixed arrival rate (stage 11). Cards are simulator
+// Load on the merchant API: card payments at a fixed arrival rate. Cards are simulator
 // PANs (999999…, approving range 00) tokenized through vault in setup, as a checkout page would.
 //
 //   SCENARIO=steady|ramp|soak|chaos   DURATION (chaos only, e.g. 6m)   RATE (chaos only, per second)
@@ -11,7 +11,7 @@ const paymentsURLs = (__ENV.PAYMENTS_URLS || "http://payments-1:8080,http://paym
 const vaultURL = __ENV.VAULT_URL || "http://vault:8080";
 const merchant = __ENV.MERCHANT || "m_load";
 const cards = Number(__ENV.CARDS || 2000);
-// Through an ingress: the URL is the ingress, the Host header picks the service (stage 12).
+// Through an ingress: the URL is the ingress, the Host header picks the service.
 const host = __ENV.PAYMENTS_HOST;
 
 const shapes = {

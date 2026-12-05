@@ -19,7 +19,7 @@ const (
 	MerchantSubscriptions = "m_subs"
 	// MerchantShop3DS challenges every customer-initiated payment (antifraud's 3DS policy).
 	MerchantShop3DS = "m_shop_3ds"
-	// MerchantShopRisk challenges only payments in the score's challenge band (H5).
+	// MerchantShopRisk challenges only payments in the score's challenge band.
 	MerchantShopRisk = "m_shop_risk"
 )
 
@@ -72,7 +72,7 @@ type person struct {
 // Legit is a fixed pool of customers, each with their own email, device and card. A few work in
 // offices of 20 people behind one IP, which is what an IP velocity rule sees as many cards from
 // one address. Requests alternate between a merchant with failover and one without, so both see
-// the same traffic at the same time (H1).
+// the same traffic at the same time.
 type Legit struct {
 	people []person
 	rng    *rand.Rand

@@ -267,7 +267,7 @@ func TestReleaseReportsACaptureThatWasNeverPending(t *testing.T) {
 	l := newLedger(t)
 	pending := l.captured("m", "bank_a", 1000, 30)
 	old := uuid.New()
-	// A capture booked by the pre-stage-7 rule: straight to available.
+	// A capture booked by the rule from before settlement files: straight to available.
 	l.insert(posting.Build(uuid.New(), uuid.New(), posting.KindPaymentCaptured, old,
 		posting.Entry{Account: posting.BankReceivable("bank_a"), Amount: money.New(500, money.USD)},
 		posting.Entry{Account: posting.MerchantAvailable("m"), Amount: money.New(-500, money.USD)},

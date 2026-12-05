@@ -202,7 +202,7 @@ func decideCreate(p Payment, c Create) ([]Event, error) {
 	switch c.Risk.Decision {
 	case RiskApprove:
 		if c.Bank == "" {
-			// Every bank's breaker is open or its bulkhead full (stage 11): declined at once, soft,
+			// Every bank's breaker is open or its bulkhead full: declined at once, soft,
 			// with no bank to name, so the merchant may retry.
 			return []Event{created, assessed, PaymentDeclined{Decline: Decline{Category: DeclineSoft, Code: CodeProcessingError}}}, nil
 		}

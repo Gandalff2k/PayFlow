@@ -20,7 +20,7 @@ var upcasters = map[string]map[int]upcaster{
 func paymentCreatedV1toV2(payload []byte) ([]byte, error) { return payload, nil }
 
 // riskAssessedV1toV2: v1 recorded the ids of the rules that fired; v2 records each rule's version
-// and the ruleset's. Versions recorded before stage 10 are unknown, so they become 0.
+// and the ruleset's. Versions in older events are unknown, so they become 0.
 func riskAssessedV1toV2(payload []byte) ([]byte, error) {
 	var v1 map[string]json.RawMessage
 	if err := json.Unmarshal(payload, &v1); err != nil {

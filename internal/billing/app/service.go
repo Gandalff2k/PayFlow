@@ -361,7 +361,7 @@ func (s *Service) ApplyOutcome(ctx context.Context, tx pgx.Tx, renewalID uuid.UU
 	return s.commitTransition(ctx, tx, row.Subscription, t, causation)
 }
 
-// countRecovery feeds the H2 counters: what failed on the first attempt, and what a retry got
+// countRecovery feeds the retry-strategy counters: what failed on the first attempt, and what a retry got
 // back, labelled with the code of the decline the retry answered.
 func (s *Service) countRecovery(ctx context.Context, tx pgx.Tx, sub domain.Subscription, r domain.Renewal, o domain.Outcome) error {
 	strategy, currency := string(sub.RetryStrategy), sub.Amount.Currency.Code()

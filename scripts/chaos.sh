@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One chaos experiment under load (stage 11): steady k6 traffic, a minute of steady state, the
+# One chaos experiment under load: steady k6 traffic, a minute of steady state, the
 # fault, the recovery, then the invariants and the numbers before, during and after.
 #
 #   make chaos-up                      the stack with toxiproxy in front of each bank

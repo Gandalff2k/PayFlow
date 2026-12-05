@@ -24,13 +24,13 @@ x-payments: &payments
     FAILOVER_DISABLED_MERCHANTS: m_shop_nofo
     VAULT_URL: http://vault:8080
     VAULT_API_KEY: dev-payments-vault-key
-    # bank-sim's 3DS access control server (stage 8).
+    # bank-sim's 3DS access control server.
     ACS_URL: http://bank-sim:8080
-    # Master keys that wrap the per-customer keys, and the HMAC key of email subjects (stage 10).
+    # Master keys that wrap the per-customer keys, and the HMAC key of email subjects.
     PII_KEYS: dev1:1VPHEKXkfOdbRMTUrMZxlBmYN6ZjvMOZhWjMjsFwszw=
     PII_ACTIVE_KEY: dev1
     PII_SUBJECT_KEY: k7EXD20cnufbbhoT47e7ADz2ORlZ+zwI0yT8nnLS/vg=
-    # Bank breakers (stage 11); BANK_BREAKERS=off make chaos-up gives H7's baseline.
+    # Bank breakers; BANK_BREAKERS=off make chaos-up gives the baseline without them.
     BANK_BREAKERS: ${BANK_BREAKERS:-on}
   depends_on:
     payments-migrate:
@@ -76,7 +76,7 @@ x-billing: &billing
     SHUTDOWN_TIMEOUT: 25s
     DATABASE_URL: postgres://payflow:payflow@postgres:5432/billing?sslmode=disable
     KAFKA_BROKERS: kafka:9092
-    # One simulated day is 4 s, a month 2 minutes (stage 8): the fixed schedule is the real
+    # One simulated day is 4 s, a month 2 minutes: the fixed schedule is the real
     # 1, 3 and 5 days. Paydays (the 1st and the 15th) every 60 s, as bank-sim funds its cards.
     BILLING_RETRY_SCHEDULE: 4s,12s,20s
     BILLING_RETRY_STRATEGY: ab
@@ -120,10 +120,10 @@ x-antifraud: &antifraud
     DATABASE_URL: postgres://payflow:payflow@postgres:5432/antifraud?sslmode=disable
     REDIS_URL: redis://redis:6379/0
     KAFKA_BROKERS: kafka:9092
-    # 3DS on every customer-initiated payment of m_shop_3ds (stage 8 baseline for H5), and only
-    # in the score's challenge band for m_shop_risk (stage 9).
+    # 3DS on every customer-initiated payment of m_shop_3ds (the baseline for risk-based 3DS), and only
+    # in the score's challenge band for m_shop_risk.
     ANTIFRAUD_3DS_POLICY: m_shop_3ds=always;m_shop_risk=risk
-    # Rules as data (stage 9): replicas poll the ruleset version; a shadow version needs this many
+    # Rules as data: replicas poll the ruleset version; a shadow version needs this many
     # checks before it can be activated (about 8 s of smoke's 40/s legit traffic).
     ANTIFRAUD_RULES_POLL: 500ms
     ANTIFRAUD_SHADOW_MIN_CHECKS: "300"
@@ -177,7 +177,7 @@ x-settlement: &settlement
     BANKSIM_URL: http://bank-sim:8080
     PAYOUT_RAIL_URL: http://bank-sim:8080
     BANKS: bank_a,bank_b,bank_c
-    # Settlement time in minutes instead of days (stage 7). SETTLEMENT_PERIOD and FILE_DELAY
+    # Settlement time in minutes instead of days. SETTLEMENT_PERIOD and FILE_DELAY
     # must equal bank-sim's. One grace period instead of two keeps smoke a period shorter; it
     # still covers an item that falls just across a period boundary.
     SETTLEMENT_PERIOD: 2m
@@ -196,7 +196,7 @@ services:
   postgres:
     image: postgres:17.6
     # Every service's pools together reach about 160 connections at full load (payments alone 2 ×
-    # 28 since stage 11 split its pool); the default 100 refused new connections in the first
+    # 28 in its API and worker pools); the default 100 refused new connections in the first
     # 200 RPS run.
     command: ["postgres", "-c", "max_connections=300"]
     environment:
@@ -266,7 +266,7 @@ services:
     image: prom/prometheus:v3.5.0
     command:
       - --config.file=/etc/prometheus/prometheus.yml
-      # k6 writes its results here during load runs (stage 11).
+      # k6 writes its results here during load runs.
       - --web.enable-remote-write-receiver
     ports:
       - "19090:9090"
@@ -385,17 +385,17 @@ services:
       # charge still pending, the second finds it approved.
       BANK_SLOW_DELAY: 6s
       # A share of plain approving cards each bank declines on its own, so failover has
-      # something to win (H1).
+      # something to win.
       BANK_PROFILES: bank_a=do_not_honor:0.08;bank_b=do_not_honor:0.03
-      # Dispute time in minutes instead of days (stage 6).
+      # Dispute time in minutes instead of days.
       CHARGEBACK_DELAY: 30s
       CHARGEBACK_RESPOND_WITHIN: 2m
       DISPUTE_DECISION_DELAY: 20s
-      # Settlement files every two minutes (stage 7); must equal settlement's.
+      # Settlement files every two minutes; must equal settlement's.
       SETTLEMENT_PERIOD: 2m
       FILE_DELAY: 10s
       BANK_ACQUIRER_FEES: bank_a=150;bank_b=120;bank_c=180
-      # Issuer state (stage 8): payday cards funded every 60 s (billing's BILLING_PAYDAYS),
+      # Issuer state: payday cards funded every 60 s (billing's BILLING_PAYDAYS),
       # up to a simulated day late; cooldown cards decline for a simulated day.
       BANK_PAYDAY_CYCLE: 60s
       BANK_PAYDAY_JITTER: 4s
@@ -573,7 +573,7 @@ services:
       PAYMENTS_URLS: http://payments-1:8080,http://payments-2:8080
       VAULT_URL: http://vault:8080
       BILLING_URL: http://billing-1:8080
-      # The customer on a 3DS challenge reads the code from bank-sim (stage 8).
+      # The customer on a 3DS challenge reads the code from bank-sim.
       BANKSIM_URL: http://bank-sim:8080
     ports:
       - "18094:8080"
@@ -585,7 +585,7 @@ services:
       - bank-sim
     restart: unless-stopped
 
-  # Load runs (stage 11): make load SCENARIO=steady|ramp|soak. Not started by make up.
+  # Load runs: make load SCENARIO=steady|ramp|soak. Not started by make up.
   k6:
     image: grafana/k6:1.0.0
     profiles: ["load"]

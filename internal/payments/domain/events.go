@@ -25,7 +25,7 @@ type PaymentCreated struct {
 	// filled in on read.
 	Customer       Customer        `json:"customer,omitzero"`
 	CustomerSealed *SealedCustomer `json:"customer_sealed,omitempty"`
-	// Absent in stage 1 events, which were all customer-initiated.
+	// Absent in the first events written, which were all customer-initiated.
 	Initiator      Initiator  `json:"initiator,omitempty"`
 	SubscriptionID *uuid.UUID `json:"subscription_id,omitempty"`
 	RenewalID      *uuid.UUID `json:"renewal_id,omitempty"`

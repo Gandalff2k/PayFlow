@@ -164,7 +164,7 @@ func (s snapshot) paymentJSON() PaymentJSON {
 	return out
 }
 
-// RiskJSON keeps "rules" (ids) from before stage 10 next to the versions in "hits".
+// RiskJSON keeps "rules" (ids) from before rule versions were recorded next to the versions in "hits".
 type RiskJSON struct {
 	domain.Risk
 	Rules []string `json:"rules,omitempty"`

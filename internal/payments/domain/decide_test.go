@@ -251,7 +251,7 @@ func TestStreamWithoutRiskRebuilds(t *testing.T) {
 		AttemptStarted{AttemptID: uuid.New(), Bank: "bank_a"},
 	})
 	if p.Risk != nil || p.Status != StatusProcessing || p.Initiator != InitiatorCustomer {
-		t.Fatalf("stage 1 stream: %+v", p)
+		t.Fatalf("first-schema stream: %+v", p)
 	}
 }
 
@@ -539,7 +539,7 @@ func checkRefunds(t *rapid.T, p Payment) {
 	}
 }
 
-// Streams written before stage 3 (one attempt, no initiator) rebuild with the attempt in
+// Streams from before failover (one attempt, no initiator) rebuild with the attempt in
 // Attempts, the payment-level decline set, and a timed-out attempt still open to inquiry.
 func TestStage1StreamsRebuild(t *testing.T) {
 	const (
@@ -581,7 +581,7 @@ func TestStage1StreamsRebuild(t *testing.T) {
 		t.Fatalf("timed-out stream: %+v", p)
 	}
 	if _, err := Decide(p, RecordInquiry{AttemptID: p.Attempt().ID, Result: "pending"}); err != nil {
-		t.Fatalf("a stage 1 timeout can be inquired: %v", err)
+		t.Fatalf("a first-schema timeout can be inquired: %v", err)
 	}
 }
 

@@ -65,7 +65,7 @@ func (c Commands) Release(ctx context.Context, disputeID uuid.UUID) (Result, err
 	})
 }
 
-// caseID may be empty for a debit from before stage 7: settlement then matches it with nothing.
+// caseID may be empty for a debit booked before case ids were recorded: settlement then matches it with nothing.
 func (c Commands) Debit(ctx context.Context, disputeID uuid.UUID, bank, caseID string, fee money.Amount) (Result, error) {
 	if bank == "" || fee.Minor < 0 {
 		return "", fmt.Errorf("%w: bank and a non-negative fee are required", ErrInvalid)

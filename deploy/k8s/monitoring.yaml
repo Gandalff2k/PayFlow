@@ -1,5 +1,5 @@
 # kube-prometheus-stack, trimmed to what one laptop needs: Prometheus, Grafana with the compose
-# dashboard, kube-state-metrics (replica counts, stage 13).
+# dashboard, kube-state-metrics (replica counts for autoscaling).
 alertmanager: {enabled: false}
 nodeExporter: {enabled: false}
 kubeEtcd: {enabled: false}

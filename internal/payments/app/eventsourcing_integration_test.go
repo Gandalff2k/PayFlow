@@ -151,7 +151,7 @@ func TestLegacyEventsUpcastAndSeal(t *testing.T) {
 	ctx := t.Context()
 	p := chargeAs(t, svc, "legacy", "old@example.com")
 
-	// Turn the stream into what stages 1–9 wrote: plaintext customer, rule ids without versions.
+	// Turn the stream into what the first event schemas wrote: plaintext customer, rule ids without versions.
 	if _, err := e.pool.Exec(ctx, `
 		UPDATE events SET schema_version = 1,
 			payload = (payload - 'customer_sealed') || '{"customer": {"email": "old@example.com", "ip": "10.0.0.9"}}'

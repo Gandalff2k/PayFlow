@@ -21,7 +21,7 @@ func rule(t testing.TB, id, kind, params, action string, weight int) compiled {
 	return c
 }
 
-// The stage 4 rules as seeded by migration 00005.
+// The original rules as seeded by migration 00005.
 func v1Rules(t testing.TB) []compiled {
 	return []compiled{
 		rule(t, RuleBlocklist, KindList, `{"entities": ["card", "device", "ip", "email"]}`, ActionDecline, 0),
@@ -32,7 +32,7 @@ func v1Rules(t testing.TB) []compiled {
 
 var defaultScoring = Scoring{ChallengeAt: 40, DeclineAt: 80}
 
-// v1Evaluate is the stage 4 Go code the data rules replace, kept here as the reference.
+// v1Evaluate is the Go code the data rules replace, kept here as the reference.
 func v1Evaluate(blocked bool, deviceCards, ipCards int) (Decision, []string) {
 	var fired []string
 	if blocked {
@@ -63,7 +63,7 @@ func TestDataRulesDecideAsTheStage4Code(t *testing.T) {
 			Counts:  map[counter]int{},
 			Amount:  money.New(rapid.Int64Range(1, 1_000_000).Draw(t, "amount"), money.USD),
 		}
-		// A missing signal counts 0, as in stage 4.
+		// A missing signal counts 0, as in the Go version.
 		deviceCards, ipCards := 0, 0
 		if hasDevice {
 			deviceCards = rapid.IntRange(1, 10).Draw(t, "device cards")
@@ -76,7 +76,7 @@ func TestDataRulesDecideAsTheStage4Code(t *testing.T) {
 		want, wantRules := v1Evaluate(blockedKind != "", deviceCards, ipCards)
 		got := decide(rules, defaultScoring, sig, "")
 		if got.Decision != want || !slices.Equal(ruleNames(got.Fired), wantRules) && len(wantRules)+len(got.Fired) > 0 {
-			t.Fatalf("data rules %s %v, stage 4 %s %v", got.Decision, ruleNames(got.Fired), want, wantRules)
+			t.Fatalf("data rules %s %v, Go version %s %v", got.Decision, ruleNames(got.Fired), want, wantRules)
 		}
 	})
 }

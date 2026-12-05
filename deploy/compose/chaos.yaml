@@ -1,4 +1,4 @@
-# Chaos runs (stage 11): docker compose -f compose.yaml -f chaos.yaml up -d (make chaos-up).
+# Chaos runs: docker compose -f compose.yaml -f chaos.yaml up -d (make chaos-up).
 # payments reaches each bank through its own toxiproxy port, so a fault can hit one bank.
 services:
   toxiproxy:

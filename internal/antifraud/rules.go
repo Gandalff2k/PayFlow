@@ -44,7 +44,7 @@ func ParseThreeDSPolicy(spec string) (map[string]string, error) {
 	return out, nil
 }
 
-// The stage 4 rules, seeded as version 1 of rules as data.
+// The original hard-coded rules, seeded as version 1 of rules as data.
 const (
 	RuleBlocklist          = "blocklist"
 	RuleDeviceCardVelocity = "device_card_velocity"

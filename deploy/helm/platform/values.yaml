@@ -6,7 +6,7 @@ postgres:
   instances: 2
   image: ghcr.io/cloudnative-pg/postgresql:17.6
   storage: 5Gi
-  # As in compose until the pooler of stage 13: every service's pools together.
+  # As in compose: every service's pools together, for when the pooler is off.
   maxConnections: "300"
   smartShutdownTimeout: 5
   stopDelay: 30
@@ -50,14 +50,14 @@ redis:
     requests: {cpu: 100m, memory: 128Mi}
     limits: {memory: 512Mi}
 
-# PgBouncer between the services and Postgres (stage 13).
+# PgBouncer between the services and Postgres.
 pooler:
   enabled: true
   instances: 2
   # Client side, per PgBouncer instance: every pod's pool at every service's maximum replicas
   # must fit, which the services chart checks at render time (connectionBudget there).
   maxClientConn: 1000
-  # Server side, per (database, role) pair and instance. Postgres's CPU is the limit (stage 11),
+  # Server side, per (database, role) pair and instance. Postgres's CPU is the limit (the compose ramp),
   # so few server connections that stay busy beat many that wait on each other.
   defaultPoolSize: 6
   # pgx prepares every statement; PgBouncer tracks them per server connection in transaction mode.
@@ -66,7 +66,7 @@ pooler:
     requests: {cpu: 100m, memory: 64Mi}
     limits: {memory: 256Mi}
 
-# Traces from every service (stage 15); off in CI's profile.
+# Traces from every service; off in CI's profile.
 jaeger:
   enabled: true
   image: jaegertracing/jaeger:2.10.0

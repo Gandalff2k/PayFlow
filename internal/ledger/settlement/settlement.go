@@ -112,7 +112,7 @@ type Released struct {
 	Released []uuid.UUID `json:"released"`
 	Already  []uuid.UUID `json:"already"`
 	Unknown  []uuid.UUID `json:"unknown"`
-	// NotPending captures were booked before stage 7, straight to available: nothing to release.
+	// NotPending captures were booked before settlement files existed, straight to available: nothing to release.
 	NotPending []uuid.UUID `json:"not_pending"`
 }
 

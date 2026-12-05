@@ -46,9 +46,9 @@ message CheckResponse {
   Decision decision = 1;
   // Ids of the active rules that fired.
   repeated string rules = 2;
-  // Sum of the weights of the score rules that fired, 0..100 (stage 9).
+  // Sum of the weights of the score rules that fired, 0..100.
   int32 score = 3;
-  // The active rule versions that fired, on every decision (stage 10); rules holds their ids.
+  // The active rule versions that fired, on every decision; rules holds their ids.
   repeated RuleHit hits = 4;
   int64 ruleset_version = 5;
 }
@@ -64,6 +64,6 @@ enum Decision {
   DECISION_DECLINE = 2;
   // Reserved for manual review; never returned.
   DECISION_REVIEW = 3;
-  // Ask the customer to pass 3DS (stage 8); only for customer-initiated payments.
+  // Ask the customer to pass 3DS; only for customer-initiated payments.
   DECISION_CHALLENGE = 4;
 }

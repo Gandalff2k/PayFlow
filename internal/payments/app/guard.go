@@ -12,7 +12,7 @@ import (
 )
 
 type GuardConfig struct {
-	// Breakers off keeps the bulkheads and turns every breaker into a pass-through (H7 baseline).
+	// Breakers off keeps the bulkheads and turns every breaker into a pass-through (the baseline without breakers).
 	Breakers bool
 	// Window is how far back the failure rate looks, in one-second buckets.
 	Window      time.Duration
@@ -65,7 +65,7 @@ func NewGuard(cfg GuardConfig, banks []string, reg prometheus.Registerer) *Guard
 			g.slots[name] = make(chan struct{}, cfg.MaxInFlight)
 		}
 	}
-	// BANK_BREAKERS=off is H7's baseline for banks; antifraud keeps its breaker.
+	// BANK_BREAKERS=off is the baseline without bank breakers; antifraud keeps its breaker.
 	g.risk = g.breaker("antifraud", true)
 	return g
 }

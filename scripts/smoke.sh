@@ -67,7 +67,7 @@ for k in sys.argv[1].split("."): v=v[int(k)] if isinstance(v, list) else v[k]
 print(v)' "$1"; }
 # What the ledger owes the merchant in all: pending (the bank has not settled the capture yet)
 # plus available. Settlement files arrive every two minutes and move money between the two at any
-# moment, so the checks before stage 7 read the sum.
+# moment, so the checks before the settlement section read the sum.
 owed() { python3 -c 'import json,sys; b=json.load(sys.stdin)["balances"][0]; print(b["pending_minor"]+b["available_minor"])'; }
 pay() { json -w '\n%{http_code}' ${TRACEPARENT:+-H "traceparent: $TRACEPARENT"} -H "Idempotency-Key: $1" -d "{\"amount\":{\"minor\":$2,\"currency\":\"USD\"},\"card_token\":\"$3\"}" "http://localhost:$4/v1/payments"; }
 expect_status() {
@@ -179,7 +179,7 @@ expect_status "$slow" 202 "slow bank"
 slow_id=$(field id <<<"${slow%$'\n'*}")
 echo "ok: decline returns 201 declined with no ledger posting, bank timeout returns 202 processing"
 
-# Stage 3: failover, a late approval captured by inquiry, a lost charge reversed.
+# Failover, a late approval captured by inquiry, a lost charge reversed.
 wait_until() {
   local what=$1 seconds=$2; shift 2
   for _ in $(seq 1 "$seconds"); do
@@ -223,7 +223,7 @@ echo "ok: a charge the bank never received ends declined bank_timeout after inqu
 wait_balance 1335
 echo "ok: ledger balance counts the late approval and the failover once each, the reversal not at all"
 
-# Stage 2: a subscription whose second month is declined and recovered by the retry.
+# A subscription whose second month is declined and recovered by the retry.
 sub() { curl -sS -H 'Content-Type: application/json' -H 'X-Merchant-Id: m_sub' "$@"; }
 
 secret=$(sub -d '{"url":"http://merchant-sim:8080/webhooks/m_sub"}' http://localhost:18087/v1/webhook-endpoints | field secret)
@@ -269,7 +269,7 @@ PY
 wait_until "signed webhooks for every step" 20 webhooks_arrived
 echo "ok: merchant-sim received every payment and subscription event with a valid signature"
 
-# Stage 3 across services: a subscription's first charge times out at the bank, inquiry captures
+# Across services: a subscription's first charge times out at the bank, inquiry captures
 # it, and billing activates the subscription from the late payment.captured.
 slow_sub() { curl -sS -H 'Content-Type: application/json' -H 'X-Merchant-Id: m_slow_sub' "$@"; }
 slow_sub_pan=$(sim_pan 00 5)
@@ -288,7 +288,7 @@ slow_renewal_payment=$(slow_sub "http://localhost:18085/v1/subscriptions/${slow_
   { echo "the renewal payment was captured without an inquiry" >&2; exit 1; }
 echo "ok: a renewal that timed out at the bank was captured by inquiry and activated the subscription"
 
-# Stage 4: antifraud before the bank, labelled traffic, the dashboard, antifraud down.
+# Antifraud before the bank, labelled traffic, the dashboard, antifraud down.
 shop() { curl -sS -H 'Content-Type: application/json' -H "X-Merchant-Id: $1" "${@:2}"; }
 customer_pay() { # merchant key card email device
   shop "$1" -H "Idempotency-Key: $2" \
@@ -313,7 +313,7 @@ echo "ok: the 4th distinct card from one device is declined fraud_suspected befo
 
 curl -fsS -X POST -H 'Content-Type: application/json' -d '{"kind":"email","value":"banned@example.com","reason":"smoke"}' \
   http://localhost:18092/v1/blocklist >/dev/null
-# Rules and the blocklist are data since stage 9: each replica picks a change up within 500 ms.
+# Rules and the blocklist are data: each replica picks a change up within 500 ms.
 sleep 1.5
 banned=$(customer_pay m_fraud smoke-banned "$(tokenize "$(sim_pan 00 15)")" banned@example.com dev_smoke_banned)
 [[ $(field decline.code <<<"$banned") == fraud_suspected && $(field risk.rules.0 <<<"$banned") == blocklist ]] ||
@@ -372,7 +372,7 @@ checked_again() {
 wait_until "payments checking with antifraud again after its restart" 5 checked_again
 echo "ok: after antifraud restarts, a fail-closed merchant's payments are checked again within ${back_try}s"
 
-# Stage 6: disputes. Chargebacks come from bank-sim's test endpoint with short deadlines; the
+# Disputes. Chargebacks come from bank-sim's test endpoint with short deadlines; the
 # saga finds the payment, freezes the amount, waits for the merchant and settles in the ledger.
 dsp() { curl -sS -H 'Content-Type: application/json' -H 'X-Merchant-Id: m_dispute' "$@"; }
 secret=$(dsp -d '{"url":"http://merchant-sim:8080/webhooks/m_dispute"}' http://localhost:18087/v1/webhook-endpoints | field secret)
@@ -528,7 +528,7 @@ PY
 wait_until "signed dispute webhooks" 20 dispute_webhooks
 echo "ok: merchant-sim received dispute.opened, dispute.won and dispute.lost with valid signatures"
 
-# Stage 7: settlement and payouts. bank-sim closes a business period every two minutes and
+# Settlement and payouts. bank-sim closes a business period every two minutes and
 # serves each bank's file ten seconds later; settlement reconciles it against the ledger.
 bank_period=$(curl -fsS http://localhost:18089/v1/test/settlement/period | field settlement_period)
 settlement_logs=$("${compose[@]}" logs settlement-1) # whole, as with metrics above
@@ -614,7 +614,7 @@ PY
 wait_until "payout webhooks" 20 payout_webhooks
 echo "ok: merchant-sim received payout.completed and payout.failed with valid signatures"
 
-# Stage 8: 3DS. m_shop_3ds challenges every customer-initiated payment; an SCA card (range 10)
+# 3DS. m_shop_3ds challenges every customer-initiated payment; an SCA card (range 10)
 # makes the issuer ask for it. The customer reads the code bank-sim "sent by SMS".
 tds() { curl -sS -H 'Content-Type: application/json' -H "X-Merchant-Id: $1" "${@:2}"; }
 tds_pay() { # merchant key pan device
@@ -678,7 +678,7 @@ wait_until "the deadline sweep" 40 swept
 [[ $(tds_status m_shop_3ds "$p_left" decline.code) == authentication_abandoned ]] || { echo "left challenge not abandoned" >&2; exit 1; }
 echo "ok: the sweep declines a left challenge (authentication_abandoned) and charges a passed one never confirmed"
 
-# Stage 8: smart retries. Payday cards (range 08) are funded every 60 s and drained between; a
+# Smart retries. Payday cards (range 08) are funded every 60 s and drained between; a
 # card whose balance is short now and whose payday is over 45 s away fails its first charge.
 # The fixed group retries after 4, 12 and 20 s, all before the payday; the smart group waits for it.
 payday_card() { # first serial to try; prints serial pan
@@ -751,7 +751,7 @@ sys.exit(0 if (smart["strategy"], smart["recovered_periods"], smart["retries"]) 
 PY
 echo "ok: on a payday card the fixed schedule spends its 3 retries before the payday; the smart one recovers with 1 after it"
 
-# Stage 9: antifraud v2. The stage 4 rules run as data (their smoke checks above passed on them).
+# Antifraud rules as data. The original rules run as data (their smoke checks above passed on them).
 af() { curl -sS -H 'Content-Type: application/json' "$@"; }
 af_version() { curl -fsS "http://localhost:$1/metrics" | awk '$1 == "antifraud_ruleset_version" {printf "%d", $2}'; }
 same_ruleset() { local a b; a=$(af_version 18092); b=$(af_version 18093); [[ -n $a && $a == "$b" && $a -ge ${1:-0} ]]; }
@@ -759,7 +759,7 @@ active_rules=$(af http://localhost:18092/v1/rules | python3 -c 'import json,sys
 print(",".join(sorted(r["rule_id"] for r in json.load(sys.stdin)["rules"] if r["mode"] == "active")))')
 [[ $active_rules == blocklist,device_card_velocity,ip_card_velocity,link_to_blocked ]] || { echo "active rules: ${active_rules}" >&2; exit 1; }
 wait_until "both antifraud replicas on one ruleset" 5 same_ruleset
-echo "ok: the stage 4 rules and link_to_blocked run as data; both replicas on ruleset $(af_version 18092)"
+echo "ok: the original rules and link_to_blocked run as data; both replicas on ruleset $(af_version 18092)"
 
 # Two new rules in shadow: any JPY payment declined, and a 3DS challenge band for big USD amounts.
 # Each new version bumps the ruleset, so both replicas have them at the version before plus two.
@@ -818,7 +818,7 @@ for rv in "smoke_jpy/${jpy_v}" "smoke_big/${big_v}"; do
 done
 
 # A fraud ring member: new card and device, but the email of a card a lost dispute blocked.
-# Its own IP: stage 4 already used five cards on customer_pay's address.
+# Its own IP: the antifraud section already used five cards on customer_pay's address.
 ring_pay() { # key card device
   shop m_fraud -H "Idempotency-Key: $1" \
     -d "{\"amount\":{\"minor\":500,\"currency\":\"USD\"},\"card_token\":\"$2\",\"customer\":{\"email\":\"ring@example.org\",\"device_id\":\"$3\",\"ip\":\"203.0.113.95\"}}" \
@@ -837,7 +837,7 @@ r=$(ring_pay smoke-ring-2 "$(tokenize "$(sim_pan 00 951)")" dev_ring_smoke_2)
 echo "ok: link_to_blocked declines a new card on a new device through the email it shares with a blocked card"
 
 # Bank declines are counted only while some rule, active or shadow, counts them; the seeded rules
-# do not. A shadow declines rule (H3's tuning candidate), then a payment the issuer declines.
+# do not. A shadow declines rule (a tuning candidate for the velocity rule), then a payment the issuer declines.
 before_declines=$(af_version 18092)
 r=$(new_rule '{"rule_id":"smoke_device_declines","kind":"velocity","params":{"key":"device","count":"declines","window":"10m","threshold":3},"action":"score","weight":40,"applies_to":"cit"}')
 [[ $(field mode <<<"$r") == shadow ]] || { echo "declines rule: $r" >&2; exit 1; }
@@ -888,11 +888,11 @@ lines=$(curl -fsS 'http://localhost:18098/v1/files?bank=bank_load' | field files
 [[ "$lines" == 100000 ]] || { echo "large file has ${lines} lines" >&2; exit 1; }
 echo "ok: a 100 000-line file streamed in and matched in ${load_secs}s (settlement-1 RSS ${rss_before} → $(rss) MiB, either replica may have run it)"
 
-# Stage 10: customer data is sealed in the event store and erased by deleting its key. Nothing
+# Customer data is sealed in the event store and erased by deleting its key. Nothing
 # of the customer is stored in payments in the clear; after the erasure antifraud forgets it too.
 erase_email="erase-$RANDOM@example.com"
 erase_ids=()
-# Its own IP and devices: stage 4 already used five cards on customer_pay's address.
+# Its own IP and devices: the antifraud section already used five cards on customer_pay's address.
 erase_pay() { # key card device
   shop m_smoke -H "Idempotency-Key: $1" \
     -d "{\"amount\":{\"minor\":500,\"currency\":\"USD\"},\"card_token\":\"$2\",\"customer\":{\"email\":\"${erase_email}\",\"device_id\":\"$3\",\"ip\":\"198.51.100.77\"}}" \
@@ -928,7 +928,7 @@ echo "ok: the customer is sealed in the event store, erased in payments and anti
   { echo "payment_view differs from the event store" >&2; "${compose[@]}" run --rm --no-deps -T payments-1 rebuild-views --check >&2; exit 1; }
 echo "ok: rebuild-views --check finds no difference between the views and the event store"
 
-# Stage 11: a bank that is down is skipped once its breaker opens. bank_a fails every charge with
+# A bank that is down is skipped once its breaker opens. bank_a fails every charge with
 # processing_error; after ten calls on a replica its breaker opens and a USD payment there starts
 # at bank_b with no attempt at bank_a. Then bank_a comes back and the half-open probe closes it.
 breaker() { curl -fsS "http://localhost:$1/metrics" | awk '$1 == "payments_breaker_state{target=\"bank_a\"}" {printf "%d", $2}'; }
@@ -956,7 +956,7 @@ go run ./cmd/invariants -settle 60s ||
   { echo "invariants failed after the smoke run" >&2; exit 1; }
 echo "ok: invariants hold after the whole smoke run"
 
-# Stage 5: card numbers live only in vault. Every PAN used above and by trafficgen (published
+# Card numbers live only in vault. Every PAN used above and by trafficgen (published
 # test cards and the simulator range) is looked for in every other service's database, every
 # Kafka topic and every container's log, and in vault's database too, which holds only ciphertext.
 # The look-arounds keep a hex run inside a ciphertext from matching by chance.

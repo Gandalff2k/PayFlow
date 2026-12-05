@@ -14,6 +14,8 @@ experiment, and the numbers below come from those runs.
 
 Banks, merchants and customers are simulated, so only test card numbers ever get into the system.
 
+![PayFlow architecture](assets/architecture.drawio.svg)
+
 ## Services
 
 | Service | What it does | Storage |
@@ -103,6 +105,12 @@ At the knee antifraud `Check` p99 went past 50 ms and the payments connection po
 so p99 jumped from 0.5 s to 2.2 s, still under the 4 s target. The limit was the single Postgres at
 about 2 CPU cores for every service together. The projections were also rebuilt from the event store
 at full traffic: 39 256 streams in 7.7 s with 0 differences.
+
+Tracing was measured with the same steady run twice on a fresh stack, every trace sampled. Latency
+barely moved: p99 went from 316 to 323 ms and antifraud `Check` p99 from 7 to 10 ms, with 0 errors
+both times. CPU is where it costs: payments went from 0.42 to 0.58 cores and all services together
+from 1.05 to 1.40, about a third more, and Jaeger held 5 GiB of traces in memory after 10 minutes.
+So sampling everything is fine on a laptop, while a real load would sample a share of traces.
 
 ### Chaos
 

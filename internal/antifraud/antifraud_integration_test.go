@@ -63,7 +63,7 @@ type fixture struct {
 	pool    *pgxpool.Pool
 }
 
-// limits are the stage 4 velocity rules' parameters; defaultLimits are the seeded ones.
+// limits are the original velocity rules' parameters; defaultLimits are the seeded ones.
 type limits struct {
 	Window      time.Duration
 	DeviceCards int

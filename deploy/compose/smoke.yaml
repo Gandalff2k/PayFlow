@@ -11,7 +11,7 @@ services:
     environment:
       SETTLEMENT_PERIOD: 30s
       FILE_DELAY: 3s
-      # Stage 7 starts payout runs itself. A scheduled run would pay out merchants whose balances
+      # The settlement section starts payout runs itself. A scheduled run would pay out merchants whose balances
       # other sections still check, at a moment that depends on the clock.
       PAYOUT_INTERVAL: 24h
   settlement-2: *settlement

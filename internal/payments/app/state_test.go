@@ -145,7 +145,7 @@ func TestIntegrationEventsDoNotDependOnTheStoredVersion(t *testing.T) {
 	})
 }
 
-// asV1 writes an event the way stages 1–9 stored it, for the types that changed since.
+// asV1 writes an event the way the first schema versions stored it, for the types that changed since.
 func asV1(t *rapid.T, e domain.Event) ([]byte, bool) {
 	switch ev := e.(type) {
 	case domain.RiskAssessed:

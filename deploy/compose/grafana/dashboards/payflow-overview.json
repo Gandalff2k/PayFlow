@@ -78,7 +78,7 @@
         "colorMode": "value",
         "graphMode": "none"
       },
-      "description": "Fraud payments declined fraud_suspected / all fraud payments (H3)."
+      "description": "Fraud payments declined fraud_suspected / all fraud payments."
     },
     {
       "type": "stat",
@@ -134,7 +134,7 @@
         "colorMode": "value",
         "graphMode": "none"
       },
-      "description": "Legit payments declined fraud_suspected / all legit payments. H3 budget: under 0.5%."
+      "description": "Legit payments declined fraud_suspected / all legit payments. Budget: under 0.5%."
     },
     {
       "type": "stat",
@@ -220,7 +220,7 @@
         "colorMode": "value",
         "graphMode": "none"
       },
-      "description": "Legit approval rate with failover (m_shop) minus without (m_shop_nofo), same traffic (H1)."
+      "description": "Legit approval rate with failover (m_shop) minus without (m_shop_nofo), same traffic."
     },
     {
       "type": "timeseries",
@@ -1391,7 +1391,7 @@
     },
     {
       "type": "timeseries",
-      "title": "Recovered revenue by retry strategy (H2)",
+      "title": "Recovered revenue by retry strategy",
       "id": 39,
       "datasource": {
         "type": "prometheus",
@@ -1517,7 +1517,7 @@
     },
     {
       "type": "timeseries",
-      "title": "Conversion with and without 3DS (H5 baseline)",
+      "title": "Conversion with and without 3DS",
       "id": 42,
       "datasource": {
         "type": "prometheus",
@@ -1760,7 +1760,7 @@
     },
     {
       "type": "row",
-      "title": "Event store (stage 10)",
+      "title": "Event store",
       "id": 48,
       "collapsed": false,
       "gridPos": {
@@ -1817,7 +1817,7 @@
           "placement": "bottom"
         }
       },
-      "description": "H6: how many events a write reads. Snapshots pay off only far above this."
+      "description": "How many events a write reads. Snapshots pay off only far above this."
     },
     {
       "type": "timeseries",
@@ -1947,7 +1947,7 @@
     },
     {
       "type": "row",
-      "title": "Resilience (stage 11)",
+      "title": "Resilience",
       "id": 53,
       "collapsed": false,
       "gridPos": {

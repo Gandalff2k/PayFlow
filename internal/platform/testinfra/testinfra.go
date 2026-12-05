@@ -32,7 +32,7 @@ type Postgres struct {
 	container *tcpostgres.PostgresContainer
 	adminURL  string
 	// With TEST_PGBOUNCER=1, tests reach their databases through PgBouncer in transaction mode,
-	// as the services do on the cluster since stage 13; migrations still connect directly.
+	// as the services do on the cluster; migrations still connect directly.
 	bouncer    testcontainers.Container
 	bouncerURL *url.URL
 }

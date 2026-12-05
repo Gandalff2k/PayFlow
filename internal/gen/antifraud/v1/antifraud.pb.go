@@ -78,7 +78,7 @@ const (
 	Decision_DECISION_DECLINE     Decision = 2
 	// Reserved for manual review; never returned.
 	Decision_DECISION_REVIEW Decision = 3
-	// Ask the customer to pass 3DS (stage 8); only for customer-initiated payments.
+	// Ask the customer to pass 3DS; only for customer-initiated payments.
 	Decision_DECISION_CHALLENGE Decision = 4
 )
 
@@ -339,9 +339,9 @@ type CheckResponse struct {
 	Decision Decision               `protobuf:"varint,1,opt,name=decision,proto3,enum=antifraud.v1.Decision" json:"decision,omitempty"`
 	// Ids of the active rules that fired.
 	Rules []string `protobuf:"bytes,2,rep,name=rules,proto3" json:"rules,omitempty"`
-	// Sum of the weights of the score rules that fired, 0..100 (stage 9).
+	// Sum of the weights of the score rules that fired, 0..100.
 	Score int32 `protobuf:"varint,3,opt,name=score,proto3" json:"score,omitempty"`
-	// The active rule versions that fired, on every decision (stage 10); rules holds their ids.
+	// The active rule versions that fired, on every decision; rules holds their ids.
 	Hits           []*RuleHit `protobuf:"bytes,4,rep,name=hits,proto3" json:"hits,omitempty"`
 	RulesetVersion int64      `protobuf:"varint,5,opt,name=ruleset_version,json=rulesetVersion,proto3" json:"ruleset_version,omitempty"`
 	unknownFields  protoimpl.UnknownFields

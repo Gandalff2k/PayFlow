@@ -112,7 +112,7 @@ type Customer struct {
 	Erased bool `json:"erased,omitempty"`
 }
 
-// SealedCustomer is the customer encrypted with its subject's key (stage 10). Deleting the key
+// SealedCustomer is the customer encrypted with its subject's key. Deleting the key
 // erases the customer from every event that holds it.
 type SealedCustomer struct {
 	KeyID      uuid.UUID `json:"key_id"`
@@ -134,9 +134,9 @@ type Risk struct {
 	Decision RiskDecision `json:"decision"`
 	Hits     []RuleHit    `json:"hits,omitempty"`
 	// RulesetVersion is antifraud's ruleset the decision was made with; 0 when unknown (events
-	// recorded before stage 10).
+	// recorded before rule versions existed).
 	RulesetVersion int64 `json:"ruleset_version,omitempty"`
-	// Score is antifraud's, 0..100 (stage 9); absent before.
+	// Score is antifraud's, 0..100; absent in older events.
 	Score       int  `json:"score,omitempty"`
 	Unavailable bool `json:"unavailable,omitempty"`
 }
