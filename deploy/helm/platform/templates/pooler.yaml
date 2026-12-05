@@ -17,7 +17,5 @@ spec:
     spec:
       containers:
         - name: pgbouncer
-          resources:
-            requests: {cpu: 100m, memory: 64Mi}
-            limits: {memory: 256Mi}
+          resources: {{- toYaml .Values.pooler.resources | nindent 12 }}
 {{- end }}

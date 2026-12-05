@@ -67,7 +67,7 @@ jobs:
       - uses: actions/checkout@v5
       - run: make smoke
 
-  # The same images on a fresh k3d cluster in the runner, sized by K8S_PROFILE=ci for its 4 vCPUs.
+  # The same images on a fresh k3d cluster in the runner, sized by K8S_PROFILE=ci for its 2 vCPUs.
   e2e:
     needs: [lint, test, integration, proto]
     runs-on: ubuntu-latest
@@ -83,7 +83,7 @@ jobs:
       - if: failure()
         run: ./scripts/k8s-dump.sh e2e-state
       - if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: e2e-state
           path: e2e-state
@@ -91,7 +91,7 @@ jobs:
       - if: github.event_name == 'push'
         run: docker save $(docker images --format '{{.Repository}}:{{.Tag}}' --filter 'reference=payflow/*:dev') | gzip -1 > images.tar.gz
       - if: github.event_name == 'push'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: images
           path: images.tar.gz

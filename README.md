@@ -242,7 +242,7 @@ Every pull request and every push to `main` runs `.github/workflows/ci.yml`:
 - then, in parallel:
   - **smoke:** the compose stack and every flow;
   - **e2e:** a fresh k3d cluster in the runner, `K8S_PROFILE=ci make k8s-up`, then
-    `make k8s-smoke`. The CI profile fits the runner's 4 vCPUs: no monitoring stack, one Postgres
+    `make k8s-smoke`. The CI profile fits the runner's 2 vCPUs: no monitoring stack, one Postgres
     instance, smaller requests; operators, PgBouncer, KEDA, two replicas and the migration hooks
     stay. A failed run uploads the cluster's state (pods, events, logs) as an artifact.
 - **publish,** on `main` and `v*` tags only, after both: the images e2e ran are pushed to

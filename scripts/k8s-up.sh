@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The whole stack on a local k3d cluster, from zero or over a running one:
 # cluster, operators, monitoring, Secrets, images, the platform chart, then the services chart.
-# K8S_PROFILE=ci fits a 4-vCPU GitHub runner: no monitoring stack, one Postgres instance, smaller
+# K8S_PROFILE=ci fits a 2-vCPU GitHub runner: no monitoring stack, one Postgres instance, smaller
 # requests (deploy/k8s/ci-*.yaml).
 set -euo pipefail
 
@@ -66,7 +66,7 @@ step "platform: Postgres, Kafka, Redis"
 helm upgrade --install platform deploy/helm/platform -n payflow-platform "${platform_values[@]}" >/dev/null
 # The primary is enough for the services. A replica joins by pg_basebackup, which waits for a spread
 # checkpoint on the primary (up to 4.5 min); it catches up in the background.
-timeout 300 bash -c 'until (($(kubectl -n payflow-platform get cluster pg -o jsonpath="{.status.readyInstances}" 2>/dev/null || echo 0) >= 1)); do sleep 2; done'
+timeout 300 bash -c 'until n=$(kubectl -n payflow-platform get cluster pg -o jsonpath="{.status.readyInstances}" 2>/dev/null); ((${n:-0} >= 1)); do sleep 2; done'
 timeout 120 bash -c 'until kubectl -n payflow-platform get deploy pg-pooler-rw >/dev/null 2>&1; do sleep 2; done'
 kubectl -n payflow-platform rollout status deploy/pg-pooler-rw --timeout=3m >/dev/null
 kubectl -n payflow-platform wait kafka/kafka --for=condition=Ready --timeout=5m
