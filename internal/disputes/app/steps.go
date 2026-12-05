@@ -10,10 +10,13 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 
 	"github.com/Gandalff2k/PayFlow/internal/disputes/clients"
 	"github.com/Gandalff2k/PayFlow/internal/disputes/domain"
 	"github.com/Gandalff2k/PayFlow/internal/platform/db"
+	"github.com/Gandalff2k/PayFlow/internal/platform/tracing"
 )
 
 const callTimeout = 2 * time.Second
@@ -70,9 +73,12 @@ type stepResult struct {
 }
 
 func (s *Service) runStep(ctx context.Context, c claimedStep) {
+	ctx, span := tracing.StartRoot(ctx, "step "+string(c.Step), attribute.String("payflow.dispute.id", c.DisputeID.String()))
+	defer span.End()
 	log := s.log.With(slog.String("dispute_id", c.DisputeID.String()), slog.String("step", string(c.Step)), slog.Int("attempt", c.Attempts))
 	d, err := loadDispute(ctx, s.pool, c.DisputeID)
 	if err != nil {
+		span.SetStatus(codes.Error, err.Error())
 		log.ErrorContext(ctx, "load dispute for step", slog.Any("error", err))
 		return
 	}
@@ -80,6 +86,7 @@ func (s *Service) runStep(ctx context.Context, c claimedStep) {
 	result, err := s.call(ctx, d, c.Step)
 	s.duration.WithLabelValues(string(c.Step)).Observe(time.Since(start).Seconds())
 	if err != nil {
+		span.SetStatus(codes.Error, err.Error())
 		s.steps.WithLabelValues(string(c.Step), "retry").Inc()
 		backoff := min(s.cfg.BaseBackoff<<min(c.Attempts-1, 16), s.cfg.MaxBackoff)
 		log.WarnContext(ctx, "saga step failed, retrying", slog.Duration("retry_in", backoff), slog.Any("error", err))
@@ -112,6 +119,7 @@ func (s *Service) runStep(ctx context.Context, c claimedStep) {
 		s.steps.WithLabelValues(string(c.Step), "stale").Inc()
 		log.WarnContext(ctx, "saga step result dropped: the lease was taken over")
 	case err != nil:
+		span.SetStatus(codes.Error, err.Error())
 		s.steps.WithLabelValues(string(c.Step), "retry").Inc()
 		log.ErrorContext(ctx, "record saga step", slog.Any("error", err))
 	default:

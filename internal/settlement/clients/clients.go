@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/Gandalff2k/PayFlow/internal/platform/httpx"
 	"github.com/Gandalff2k/PayFlow/internal/platform/money"
 	"github.com/Gandalff2k/PayFlow/internal/settlement/file"
 )
@@ -38,7 +39,7 @@ type base struct {
 }
 
 func newBase(baseURL string, timeout time.Duration) base {
-	return base{url: baseURL, http: &http.Client{Timeout: timeout}}
+	return base{url: baseURL, http: httpx.NewClient(timeout)}
 }
 
 func (b base) do(ctx context.Context, op, method, path string, body, out any) error {
@@ -96,7 +97,7 @@ type Bank struct {
 }
 
 func NewBank(bankURL, railURL string, timeout time.Duration) Bank {
-	return Bank{base: newBase(bankURL, timeout), rail: newBase(railURL, timeout), files: &http.Client{}}
+	return Bank{base: newBase(bankURL, timeout), rail: newBase(railURL, timeout), files: httpx.NewClient(0)}
 }
 
 // File opens a period's settlement file. The caller reads the body as a stream and closes it.

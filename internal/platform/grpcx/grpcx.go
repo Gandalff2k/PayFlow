@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/keepalive"
@@ -41,7 +42,7 @@ func NewServer(log *slog.Logger, reg prometheus.Registerer) *grpc.Server {
 	// Clients balance over the addresses DNS gave them when they connected, and resolve again only
 	// when a connection ends. Ending each one after a while lets a pod added by a scale-out get
 	// its share within a minute; the grace lets calls in flight finish.
-	return grpc.NewServer(grpc.UnaryInterceptor(interceptor), grpc.KeepaliveParams(keepalive.ServerParameters{
+	return grpc.NewServer(grpc.UnaryInterceptor(interceptor), grpc.StatsHandler(otelgrpc.NewServerHandler()), grpc.KeepaliveParams(keepalive.ServerParameters{
 		MaxConnectionAge: 30 * time.Second, MaxConnectionAgeGrace: 5 * time.Second,
 	}))
 }

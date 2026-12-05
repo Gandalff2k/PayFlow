@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/Gandalff2k/PayFlow/internal/platform/httpx"
 	"github.com/Gandalff2k/PayFlow/internal/platform/money"
 )
 
@@ -40,7 +41,7 @@ type base struct {
 }
 
 func newBase(baseURL string, timeout time.Duration) base {
-	return base{url: baseURL, http: &http.Client{Timeout: timeout}}
+	return base{url: baseURL, http: httpx.NewClient(timeout)}
 }
 
 // do sends body as JSON (if any) and decodes a 2xx answer into out. A 404 is ErrNotFound; any

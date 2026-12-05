@@ -14,8 +14,12 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/Gandalff2k/PayFlow/internal/platform/logging"
+	"github.com/Gandalff2k/PayFlow/internal/platform/tracing"
 )
 
 // ErrPermanent marks a record that no retry can fix (bad payload, unsupported schema): it goes to
@@ -337,16 +341,31 @@ func (w *partitionWorker) run(ctx context.Context) {
 // process returns false when the worker was told to stop before the record was settled.
 func (w *partitionWorker) process(ctx context.Context, rec *kgo.Record) bool {
 	cfg := w.c.cfg
+	// A child of the span that wrote the event (its traceparent header), so the event's effects
+	// show in the trace of the request that caused it. One span covers every attempt.
+	ctx, span := tracing.Tracer().Start(tracing.Extract(ctx, func(k string) string { return header(rec, k) }),
+		"process "+rec.Topic, trace.WithSpanKind(trace.SpanKindConsumer), trace.WithAttributes(
+			attribute.String("messaging.system", "kafka"),
+			attribute.String("messaging.destination.name", rec.Topic),
+			attribute.String("messaging.consumer.group.name", cfg.Group),
+			attribute.Int("messaging.destination.partition.id", int(rec.Partition)),
+			attribute.Int64("messaging.kafka.offset", rec.Offset),
+		))
+	defer span.End()
 	for attempt := 1; ; attempt++ {
 		hctx, cancel := context.WithTimeout(ctx, cfg.HandlerTimeout)
 		outcome, err := w.c.handle(hctx, rec)
 		cancel()
 		if err == nil {
+			span.SetAttributes(attribute.String("payflow.outcome", string(outcome)), attribute.Int("payflow.attempts", attempt))
 			w.c.records.WithLabelValues(cfg.Group, string(outcome)).Inc()
 			w.c.lag.WithLabelValues(cfg.Group).Observe(time.Since(rec.Timestamp).Seconds())
 			return true
 		}
+		span.AddEvent("attempt failed", trace.WithAttributes(attribute.Int("attempt", attempt), attribute.String("error", err.Error())))
 		if errors.Is(err, ErrPermanent) || attempt >= cfg.MaxAttempts {
+			span.SetAttributes(attribute.Bool("payflow.dead_lettered", true), attribute.Int("payflow.attempts", attempt))
+			span.SetStatus(codes.Error, err.Error())
 			return w.deadLetter(ctx, rec, err, attempt)
 		}
 		backoff := cfg.BaseBackoff << (attempt - 1)

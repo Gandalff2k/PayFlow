@@ -92,4 +92,5 @@ console     http://console.localhost:18000
 API         http://api.localhost:18000
 Grafana     http://grafana.localhost:18000
 Prometheus  http://prometheus.localhost:18000
+Jaeger      http://jaeger.localhost:18000
 EOF

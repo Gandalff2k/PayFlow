@@ -66,6 +66,14 @@ pooler:
     requests: {cpu: 100m, memory: 64Mi}
     limits: {memory: 256Mi}
 
+# Traces from every service (stage 15); off in CI's profile.
+jaeger:
+  enabled: true
+  image: jaegertracing/jaeger:2.10.0
+  resources:
+    requests: {cpu: 50m, memory: 128Mi}
+    limits: {memory: 1Gi}
+
 # PodMonitors for kube-prometheus-stack; off in CI's profile, which installs no Prometheus.
 monitoring:
   enabled: true

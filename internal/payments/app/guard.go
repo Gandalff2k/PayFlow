@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"time"
 
@@ -36,7 +37,10 @@ type Guard struct {
 	inFlight *prometheus.GaugeVec
 }
 
-var errBankFailed = errors.New("bank failed")
+var (
+	errBankFailed = errors.New("bank failed")
+	errCallerGone = errors.New("caller gave up")
+)
 
 func NewGuard(cfg GuardConfig, banks []string, reg prometheus.Registerer) *Guard {
 	g := &Guard{
@@ -78,9 +82,12 @@ func (g *Guard) breaker(target string, enforce bool) *gobreaker.TwoStepCircuitBr
 		BucketPeriod: time.Second,
 		Timeout:      g.cfg.OpenFor,
 		ReadyToTrip: func(c gobreaker.Counts) bool {
-			return enforce && g.cfg.MinCalls > 0 && c.Requests >= g.cfg.MinCalls &&
-				float64(c.TotalFailures) >= g.cfg.FailureRate*float64(c.Requests)
+			// Excluded calls are still in Requests; left there they would water the rate down.
+			calls := c.Requests - c.TotalExclusions
+			return enforce && g.cfg.MinCalls > 0 && calls >= g.cfg.MinCalls &&
+				float64(c.TotalFailures) >= g.cfg.FailureRate*float64(calls)
 		},
+		IsExcluded: func(err error) bool { return errors.Is(err, errCallerGone) },
 		OnStateChange: func(name string, _, to gobreaker.State) {
 			g.state.WithLabelValues(name).Set(float64(to))
 			g.changes.WithLabelValues(name, to.String()).Inc()
@@ -168,17 +175,21 @@ func guarded(done func(failed bool), call func() (failed bool)) {
 	failed = call()
 }
 
-// AcquireRisk is the breaker in front of antifraud; ok false means apply the fail policy now.
-func (g *Guard) AcquireRisk() (done func(failed bool), ok bool) {
+// AcquireRisk is the breaker in front of antifraud; ok false means apply the fail policy now. A
+// check that failed after caller ended says nothing about antifraud and is left out of the count.
+func (g *Guard) AcquireRisk(caller context.Context) (done func(failed bool), ok bool) {
 	report, err := g.risk.Allow()
 	if err != nil {
 		return nil, false
 	}
 	return func(failed bool) {
-		if failed {
-			report(errBankFailed)
-		} else {
+		switch {
+		case !failed:
 			report(nil)
+		case caller.Err() != nil:
+			report(errCallerGone)
+		default:
+			report(errBankFailed)
 		}
 	}, true
 }

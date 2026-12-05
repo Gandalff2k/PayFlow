@@ -9,8 +9,11 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 
 	"github.com/Gandalff2k/PayFlow/internal/platform/db"
+	"github.com/Gandalff2k/PayFlow/internal/platform/tracing"
 )
 
 const (
@@ -84,6 +87,8 @@ func (s *Service) StepRound(ctx context.Context) (int, error) {
 }
 
 func (s *Service) runStep(ctx context.Context, c claimed) {
+	ctx, span := tracing.StartRoot(ctx, "step "+c.Kind, attribute.String("payflow.step.key", c.Key))
+	defer span.End()
 	log := s.log.With(slog.String("kind", c.Kind), slog.String("key", c.Key), slog.Int("attempt", c.Attempts))
 	var err error
 	switch c.Kind {
@@ -107,6 +112,7 @@ func (s *Service) runStep(ctx context.Context, c claimed) {
 		s.steps.WithLabelValues(c.Kind, "stale").Inc()
 		log.WarnContext(ctx, "step result dropped: the lease was taken over")
 	default:
+		span.SetStatus(codes.Error, err.Error())
 		s.steps.WithLabelValues(c.Kind, "retry").Inc()
 		backoff := min(s.cfg.BaseBackoff<<min(c.Attempts-1, 16), s.cfg.MaxBackoff)
 		log.WarnContext(ctx, "step failed, retrying", slog.Duration("retry_in", backoff), slog.Any("error", err))

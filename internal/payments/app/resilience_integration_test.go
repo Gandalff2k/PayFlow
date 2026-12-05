@@ -172,3 +172,35 @@ func TestRefundsIgnoreAnOpenBreaker(t *testing.T) {
 		t.Fatalf("breaker should still be open: %v", attemptBanks(p))
 	}
 }
+
+// Clients that hang up while antifraud is being asked say nothing about antifraud: were they
+// counted, they would open the breaker and send fail-open merchants' payments through unchecked.
+func TestRequestsCancelledDuringTheRiskCheckDoNotOpenTheBreaker(t *testing.T) {
+	e := setup(t, 0)
+	var (
+		calls  atomic.Int32
+		hangUp context.CancelFunc
+	)
+	risk := riskFunc(func(ctx context.Context, _ app.RiskRequest) (domain.Risk, error) {
+		calls.Add(1)
+		if hangUp != nil {
+			hangUp()
+			<-ctx.Done()
+			return domain.Risk{}, ctx.Err()
+		}
+		return domain.Risk{Decision: domain.RiskApprove}, nil
+	})
+	svc := guarded(e, risk, e.banks, testGuard)
+	for i := range 2 * int(testGuard.MinCalls) {
+		ctx, cancel := context.WithCancel(t.Context())
+		hangUp = cancel
+		if _, err := svc.Charge(ctx, charge(fmt.Sprint("gone-", i), 1000, "tok_ok")); !errors.Is(err, context.Canceled) {
+			t.Fatalf("hung-up request %d: %v", i, err)
+		}
+	}
+	hangUp = nil
+	p := decode[app.PaymentJSON](t, mustCharge(t, svc, charge("stayed", 1000, "tok_ok")))
+	if int64(calls.Load()) != int64(2*testGuard.MinCalls)+1 || p.Risk == nil || p.Risk.Unavailable {
+		t.Fatalf("antifraud asked %d times, payment's risk %+v", calls.Load(), p.Risk)
+	}
+}

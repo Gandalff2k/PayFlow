@@ -141,7 +141,7 @@ func (s *Service) settleAuthentication(ctx context.Context, snap snapshot, acsSt
 	if result != domain.AuthAuthenticated {
 		return renderCharge(next), nil
 	}
-	return s.continueCharge(ctx, p.MerchantID, "", next, nil)
+	return s.continueCharge(ctx, p.MerchantID, "", next, nil, false)
 }
 
 type AuthSweepConfig struct {

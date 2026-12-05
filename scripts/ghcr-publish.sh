@@ -17,7 +17,13 @@ for image in "${images[@]}"; do
   repo="ghcr.io/${owner}/payflow-${image#payflow/}"
   for tag in "${tags[@]}"; do
     docker tag "${image}:dev" "${repo}:${tag}"
-    docker push --quiet "${repo}:${tag}"
+    # The first push of a new package can be denied while GHCR links it to the repository
+    # (seen on the first run: the package appeared, the push failed); the next attempt passes.
+    for attempt in 1 2 3; do
+      docker push --quiet "${repo}:${tag}" && break
+      ((attempt < 3)) || exit 1
+      sleep $((attempt * 10))
+    done
   done
   echo "${repo}: ${tags[*]}"
 done

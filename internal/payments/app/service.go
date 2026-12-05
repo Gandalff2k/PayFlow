@@ -217,11 +217,12 @@ func (s *Service) Charge(ctx context.Context, req ChargeRequest) (Response, erro
 	if resp, settled := settledByClaim(claim); settled {
 		return resp, nil
 	}
-	snap := snapshot{}
+	snap, resumed := snapshot{}, false
 	if claim.Outcome == idempotency.TakenOver {
 		if snap, err = s.load(ctx, s.pool, claim.ResourceID); err != nil {
 			return Response{}, err
 		}
+		resumed = snap.payment.Exists()
 	}
 	var resolved *card.Card
 	if !snap.payment.Exists() {
@@ -232,7 +233,7 @@ func (s *Service) Charge(ctx context.Context, req ChargeRequest) (Response, erro
 			return resp, err
 		}
 	}
-	return s.continueCharge(ctx, req.MerchantID, req.IdempotencyKey, snap, resolved)
+	return s.continueCharge(ctx, req.MerchantID, req.IdempotencyKey, snap, resolved, resumed)
 }
 
 // createPayment detokenizes the card, asks antifraud, then creates the payment with both answers
@@ -323,8 +324,9 @@ func (s *Service) createPayment(ctx context.Context, req ChargeRequest, paymentI
 // continueCharge is both the normal path after the payment is created and the recovery point for
 // a key taken over from a crashed request: the bank is called with the attempt id already stored,
 // so a charge the bank already made is returned, not repeated. Each failover is committed before
-// the next bank is called, so a crash resumes at the attempt in flight.
-func (s *Service) continueCharge(ctx context.Context, merchantID, key string, snap snapshot, resolved *card.Card) (Response, error) {
+// the next bank is called, so a crash resumes at the attempt in flight. resumed marks that attempt
+// as one an earlier holder of the key may already have sent.
+func (s *Service) continueCharge(ctx context.Context, merchantID, key string, snap snapshot, resolved *card.Card, resumed bool) (Response, error) {
 	if !snap.payment.Exists() {
 		return Response{}, fmt.Errorf("idempotency key %s points to missing payment", key)
 	}
@@ -354,7 +356,7 @@ func (s *Service) continueCharge(ctx context.Context, merchantID, key string, sn
 			// end of the budget.
 			callCtx, callCancel = context.WithDeadline(work, budgetEnd)
 		}
-		cmd, err := s.chargeAttempt(callCtx, snap.payment, *resolved, a, budgetEnd)
+		cmd, err := s.chargeAttempt(callCtx, snap.payment, *resolved, a, budgetEnd, resumed && firstCall)
 		callCancel()
 		if err != nil {
 			return Response{}, err
@@ -366,7 +368,7 @@ func (s *Service) continueCharge(ctx context.Context, merchantID, key string, sn
 	}
 }
 
-func (s *Service) chargeAttempt(ctx context.Context, p domain.Payment, c card.Card, a domain.Attempt, budgetEnd time.Time) (domain.Command, error) {
+func (s *Service) chargeAttempt(ctx context.Context, p domain.Payment, c card.Card, a domain.Attempt, budgetEnd time.Time, maybeSent bool) (domain.Command, error) {
 	b, ok := s.banks[a.Bank]
 	if !ok {
 		return nil, fmt.Errorf("attempt %s: unknown bank %s", a.ID, a.Bank)
@@ -383,6 +385,11 @@ func (s *Service) chargeAttempt(ctx context.Context, p domain.Payment, c card.Ca
 	}
 	var code string
 	switch {
+	case maybeSent && (errors.Is(err, errNotCalled) || errors.Is(err, bank.ErrNotSent)):
+		// "Not sent" is only true of this call: an earlier one may have charged the card, so only
+		// the bank can say how the attempt ended.
+		s.attempts.WithLabelValues(a.Bank, "timed_out").Inc()
+		return domain.RecordTimeout{AttemptID: a.ID}, nil
 	case errors.Is(err, errNotCalled):
 		// The breaker opened or the bulkhead filled after the bank was picked: nothing was sent,
 		// so this fails over like a bank that refused the connection.

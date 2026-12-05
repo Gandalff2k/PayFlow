@@ -14,6 +14,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/Gandalff2k/PayFlow/internal/payments/card"
+	"github.com/Gandalff2k/PayFlow/internal/platform/httpx"
 	"github.com/Gandalff2k/PayFlow/internal/platform/money"
 )
 
@@ -74,7 +75,7 @@ func NewClients(banks []Endpoint, timeout time.Duration, reg prometheus.Register
 	for _, b := range banks {
 		out[b.Name] = &Client{
 			name: b.Name, baseURL: b.URL, timeout: timeout, duration: duration,
-			http: &http.Client{Timeout: timeout},
+			http: httpx.NewClient(timeout),
 		}
 	}
 	return out

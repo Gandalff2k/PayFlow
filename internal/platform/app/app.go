@@ -25,6 +25,7 @@ import (
 	"github.com/Gandalff2k/PayFlow/internal/platform/db"
 	"github.com/Gandalff2k/PayFlow/internal/platform/httpx"
 	"github.com/Gandalff2k/PayFlow/internal/platform/logging"
+	"github.com/Gandalff2k/PayFlow/internal/platform/tracing"
 )
 
 const defaultShutdownTimeout = 25 * time.Second
@@ -101,6 +102,19 @@ func Run(ctx context.Context, opts Options) error {
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	shutdownTracing, err := tracing.Setup(ctx, opts.Name)
+	if err != nil {
+		return fmt.Errorf("tracing: %w", err)
+	}
+	// Last, so spans of the drain are exported too.
+	defer func() {
+		flushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if flushErr := shutdownTracing(flushCtx); flushErr != nil {
+			log.Warn("tracing flush failed", slog.Any("error", flushErr))
+		}
+	}()
+
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(
 		collectors.NewGoCollector(),
@@ -142,7 +156,7 @@ func Run(ctx context.Context, opts Options) error {
 			return fmt.Errorf("listen %s: %w", cfg.httpAddr, err)
 		}
 	}
-	srv := httpx.NewServer(httpx.Instrument(mux, reg))
+	srv := httpx.NewServer(httpx.Trace(httpx.Instrument(mux, reg)))
 
 	// Failures from the server or a worker; buffered so no sender blocks after shutdown starts.
 	failures := make(chan error, len(workers)+1)

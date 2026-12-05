@@ -41,7 +41,7 @@ func (s *Service) assessRisk(ctx context.Context, req RiskRequest) domain.Risk {
 		risk domain.Risk
 		err  = errRiskOpen
 	)
-	if done, ok := s.cfg.Guard.AcquireRisk(); ok {
+	if done, ok := s.cfg.Guard.AcquireRisk(ctx); ok {
 		guarded(done, func() bool {
 			checkCtx, cancel := context.WithTimeout(ctx, s.cfg.RiskTimeout)
 			defer cancel()

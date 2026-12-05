@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -53,5 +55,27 @@ func TestDetokenizeTimeoutIsNeitherRejectedNorFailed(t *testing.T) {
 	_, err := vault.New(srv.URL, "k").Detokenize(ctx, "card_x")
 	if err == nil || errors.Is(err, card.ErrRejected) || errors.Is(err, card.ErrVaultFailed) || errors.Is(err, card.ErrNotFound) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// http.Client's error repeats the URL; it must not carry the token into logs or spans.
+func TestDetokenizeTransportErrorHidesTheToken(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
+	defer srv.Close()
+	for name, tc := range map[string]struct {
+		url  string
+		want error
+	}{
+		"timeout": {srv.URL, context.DeadlineExceeded},
+		"refused": {"http://127.0.0.1:1", syscall.ECONNREFUSED},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+			defer cancel()
+			_, err := vault.New(tc.url, "k").Detokenize(ctx, "card_sekret")
+			if !errors.Is(err, tc.want) || strings.Contains(err.Error(), "sekret") {
+				t.Fatalf("err = %v, want %v without the token", err, tc.want)
+			}
+		})
 	}
 }

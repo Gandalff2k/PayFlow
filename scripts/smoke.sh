@@ -69,7 +69,7 @@ print(v)' "$1"; }
 # plus available. Settlement files arrive every two minutes and move money between the two at any
 # moment, so the checks before stage 7 read the sum.
 owed() { python3 -c 'import json,sys; b=json.load(sys.stdin)["balances"][0]; print(b["pending_minor"]+b["available_minor"])'; }
-pay() { json -w '\n%{http_code}' -H "Idempotency-Key: $1" -d "{\"amount\":{\"minor\":$2,\"currency\":\"USD\"},\"card_token\":\"$3\"}" "http://localhost:$4/v1/payments"; }
+pay() { json -w '\n%{http_code}' ${TRACEPARENT:+-H "traceparent: $TRACEPARENT"} -H "Idempotency-Key: $1" -d "{\"amount\":{\"minor\":$2,\"currency\":\"USD\"},\"card_token\":\"$3\"}" "http://localhost:$4/v1/payments"; }
 expect_status() {
   local got=${1##*$'\n'}
   [[ "$got" == "$2" ]] || { echo "$3: got HTTP $got, want $2: ${1%$'\n'*}" >&2; exit 1; }
@@ -116,13 +116,29 @@ wait_balance() {
 }
 
 # 10.99 USD: fee = round_half_even(1099 × 290 / 10000) + 30 = 32 + 30 = 62
-paid=$(pay smoke-pay 1099 "$ok_token" 18081)
+# The first payment starts a trace of a known id, looked up in Jaeger once the ledger has it.
+trace_id=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
+paid=$(TRACEPARENT="00-${trace_id}-$(python3 -c 'import secrets; print(secrets.token_hex(8))')-01" pay smoke-pay 1099 "$ok_token" 18081)
 expect_status "$paid" 201 "pay"
 payment_id=$(field id <<<"${paid%$'\n'*}")
 [[ $(field card.last4 <<<"${paid%$'\n'*}") == 4242 && $(field card.brand <<<"${paid%$'\n'*}") == visa ]] ||
   { echo "payment card summary: ${paid%$'\n'*}" >&2; exit 1; }
 wait_balance 1037
 echo "ok: payment captured, ledger balance amount - fee"
+
+# Spans leave each service in batches every few seconds.
+trace_services() {
+  curl -fsS "http://localhost:16686/api/traces/${trace_id}" 2>/dev/null |
+    python3 -c 'import json,sys; t=json.load(sys.stdin)["data"][0]; print(" ".join(sorted({p["serviceName"] for p in t["processes"].values()})))'
+}
+for _ in $(seq 1 30); do
+  services=$(trace_services || true)
+  [[ $services == *antifraud* && $services == *bank-sim* && $services == *ledger* && $services == *payments* && $services == *vault* ]] && break
+  sleep 1
+done
+[[ $services == *antifraud* && $services == *bank-sim* && $services == *ledger* && $services == *payments* && $services == *vault* ]] ||
+  { echo "payment trace in Jaeger has spans from: ${services:-nothing}; want antifraud, bank-sim, ledger, payments, vault" >&2; exit 1; }
+echo "ok: one trace in Jaeger for the payment: ${services}"
 
 replay=$(pay smoke-pay 1099 "$ok_token" 18082)
 [[ "$replay" == "$paid" ]] || { echo "replay on the other replica differs" >&2; exit 1; }
@@ -515,7 +531,8 @@ echo "ok: merchant-sim received dispute.opened, dispute.won and dispute.lost wit
 # Stage 7: settlement and payouts. bank-sim closes a business period every two minutes and
 # serves each bank's file ten seconds later; settlement reconciles it against the ledger.
 bank_period=$(curl -fsS http://localhost:18089/v1/test/settlement/period | field settlement_period)
-"${compose[@]}" logs settlement-1 | grep -q "\"settlement_period\":\"${bank_period}\"" \
+settlement_logs=$("${compose[@]}" logs settlement-1) # whole, as with metrics above
+grep -q "\"settlement_period\":\"${bank_period}\"" <<<"$settlement_logs" \
   || { echo "settlement and bank-sim disagree on SETTLEMENT_PERIOD (bank-sim: ${bank_period})" >&2; exit 1; }
 echo "ok: settlement and bank-sim use the same business period (${bank_period})"
 

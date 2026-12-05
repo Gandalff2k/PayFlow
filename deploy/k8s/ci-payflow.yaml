@@ -22,3 +22,5 @@ services:
   merchant-sim:
     resources:
       requests: {cpu: 10m}
+tracing:
+  endpoint: ""

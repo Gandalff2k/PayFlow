@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/Gandalff2k/PayFlow/internal/platform/logging"
 )
@@ -25,11 +26,14 @@ func Instrument(next http.Handler, reg prometheus.Registerer) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		span := trace.SpanFromContext(r.Context())
 		r = r.WithContext(logging.WithCorrelation(r.Context()))
 		next.ServeHTTP(rec, r)
 		route := r.Pattern // set by ServeMux on this request once it matched
 		if route == "" {
 			route = "unmatched"
+		} else {
+			span.SetName(route)
 		}
 		duration.WithLabelValues(route, r.Method, strconv.Itoa(rec.status)).Observe(time.Since(start).Seconds())
 	})

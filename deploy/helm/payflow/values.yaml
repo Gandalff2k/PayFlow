@@ -32,6 +32,10 @@ autoscaling:
   # ramp's dips do not make it flap.
   scaleDownWindowSeconds: 300
 
+# Where the services send traces (OTLP over gRPC); empty sends none. The platform chart runs Jaeger.
+tracing:
+  endpoint: http://jaeger.payflow-platform.svc:4317
+
 # ServiceMonitors for kube-prometheus-stack; off in CI's profile, which installs no Prometheus.
 monitoring:
   enabled: true

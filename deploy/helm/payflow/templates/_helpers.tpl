@@ -37,6 +37,10 @@ env:
   - name: REDIS_URL
     value: redis://{{ .root.Values.platform.redis }}/0
   {{- end }}
+  {{- with .root.Values.tracing.endpoint }}
+  - name: OTEL_EXPORTER_OTLP_ENDPOINT
+    value: {{ . }}
+  {{- end }}
   {{- range $k, $v := .svc.env }}
   - name: {{ $k }}
     value: {{ $v | quote }}

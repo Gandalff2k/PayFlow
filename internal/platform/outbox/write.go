@@ -6,6 +6,8 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/Gandalff2k/PayFlow/internal/platform/tracing"
 )
 
 type Message struct {
@@ -22,7 +24,8 @@ func Write(ctx context.Context, tx pgx.Tx, msgs ...Message) error {
 	}
 	batch := &pgx.Batch{}
 	for _, m := range msgs {
-		headers, err := json.Marshal(m.Headers)
+		// The trace that wrote the event travels with it, so the consumer's span joins that trace.
+		headers, err := json.Marshal(tracing.Inject(ctx, m.Headers))
 		if err != nil {
 			return fmt.Errorf("encode outbox headers: %w", err)
 		}

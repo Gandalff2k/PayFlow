@@ -16,3 +16,5 @@ redis:
     requests: {cpu: 25m}
 monitoring:
   enabled: false
+jaeger:
+  enabled: false

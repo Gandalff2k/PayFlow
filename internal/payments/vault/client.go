@@ -4,12 +4,14 @@ package vault
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
 
 	"github.com/Gandalff2k/PayFlow/internal/payments/card"
+	"github.com/Gandalff2k/PayFlow/internal/platform/httpx"
 )
 
 type Client struct {
@@ -20,7 +22,7 @@ type Client struct {
 
 // New takes no timeout: every call runs under the caller's deadline (VAULT_TIMEOUT).
 func New(baseURL, apiKey string) *Client {
-	return &Client{baseURL: strings.TrimRight(baseURL, "/"), apiKey: apiKey, http: &http.Client{}}
+	return &Client{baseURL: strings.TrimRight(baseURL, "/"), apiKey: apiKey, http: httpx.NewClient(0)}
 }
 
 // Detokenize never puts the response body into an error: it holds the PAN.
@@ -32,6 +34,11 @@ func (c *Client) Detokenize(ctx context.Context, token string) (card.Card, error
 	req.Header.Set("Authorization", "Bearer "+c.apiKey)
 	resp, err := c.http.Do(req)
 	if err != nil {
+		// url.Error repeats the URL, and with it the token.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
+		}
 		return card.Card{}, fmt.Errorf("detokenize: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()

@@ -11,6 +11,10 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+
+	"github.com/Gandalff2k/PayFlow/internal/platform/tracing"
 )
 
 type Task struct {
@@ -165,6 +169,9 @@ func claim(ctx context.Context, tx pgx.Tx, limit int) ([]Task, error) {
 
 // runOne returns an error only when the batch transaction itself is broken.
 func (w *Worker) runOne(ctx context.Context, tx pgx.Tx, task Task) error {
+	// A task runs long after the request that scheduled it: its own trace.
+	ctx, span := tracing.StartRoot(ctx, "task "+task.Kind, attribute.String("payflow.task.key", task.Key))
+	defer span.End()
 	sp, err := tx.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("savepoint: %w", err)
@@ -186,6 +193,7 @@ func (w *Worker) runOne(ctx context.Context, tx pgx.Tx, task Task) error {
 	if rbErr := sp.Rollback(ctx); rbErr != nil {
 		return fmt.Errorf("rollback savepoint: %w", rbErr)
 	}
+	span.SetStatus(codes.Error, err.Error())
 	return w.retryLater(ctx, tx, task, err)
 }
 

@@ -12,6 +12,7 @@ import (
 
 	"github.com/Gandalff2k/PayFlow/internal/payments/card"
 	"github.com/Gandalff2k/PayFlow/internal/payments/domain"
+	"github.com/Gandalff2k/PayFlow/internal/platform/httpx"
 	"github.com/Gandalff2k/PayFlow/internal/platform/money"
 )
 
@@ -28,7 +29,7 @@ type Client struct {
 }
 
 func New(baseURL string, timeout time.Duration) *Client {
-	return &Client{url: baseURL, http: &http.Client{Timeout: timeout}}
+	return &Client{url: baseURL, http: httpx.NewClient(timeout)}
 }
 
 type challengeBody struct {

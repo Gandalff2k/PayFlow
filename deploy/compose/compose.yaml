@@ -5,12 +5,14 @@ x-build: &build
   dockerfile: deploy/docker/Dockerfile
 
 # App replicas reuse the image their migrate job builds, so each service is built once.
+# PAYFLOW_OTLP_ENDPOINT= (set, empty) starts the stack without tracing.
 x-payments: &payments
   image: payflow/payments:dev
   pull_policy: never
   environment: &payments-env
     HTTP_ADDR: ":8080"
     LOG_LEVEL: info
+    OTEL_EXPORTER_OTLP_ENDPOINT: ${PAYFLOW_OTLP_ENDPOINT-http://jaeger:4317}
     SHUTDOWN_TIMEOUT: 25s
     DATABASE_URL: postgres://payflow:payflow@postgres:5432/payments?sslmode=disable
     KAFKA_BROKERS: kafka:9092
@@ -52,6 +54,7 @@ x-ledger: &ledger
   environment:
     HTTP_ADDR: ":8080"
     LOG_LEVEL: info
+    OTEL_EXPORTER_OTLP_ENDPOINT: ${PAYFLOW_OTLP_ENDPOINT-http://jaeger:4317}
     SHUTDOWN_TIMEOUT: 25s
     DATABASE_URL: postgres://payflow:payflow@postgres:5432/ledger?sslmode=disable
     KAFKA_BROKERS: kafka:9092
@@ -69,6 +72,7 @@ x-billing: &billing
   environment:
     HTTP_ADDR: ":8080"
     LOG_LEVEL: info
+    OTEL_EXPORTER_OTLP_ENDPOINT: ${PAYFLOW_OTLP_ENDPOINT-http://jaeger:4317}
     SHUTDOWN_TIMEOUT: 25s
     DATABASE_URL: postgres://payflow:payflow@postgres:5432/billing?sslmode=disable
     KAFKA_BROKERS: kafka:9092
@@ -92,6 +96,7 @@ x-webhooks: &webhooks
   environment:
     HTTP_ADDR: ":8080"
     LOG_LEVEL: info
+    OTEL_EXPORTER_OTLP_ENDPOINT: ${PAYFLOW_OTLP_ENDPOINT-http://jaeger:4317}
     SHUTDOWN_TIMEOUT: 25s
     DATABASE_URL: postgres://payflow:payflow@postgres:5432/webhooks?sslmode=disable
     KAFKA_BROKERS: kafka:9092
@@ -110,6 +115,7 @@ x-antifraud: &antifraud
   environment:
     HTTP_ADDR: ":8080"
     LOG_LEVEL: info
+    OTEL_EXPORTER_OTLP_ENDPOINT: ${PAYFLOW_OTLP_ENDPOINT-http://jaeger:4317}
     SHUTDOWN_TIMEOUT: 25s
     DATABASE_URL: postgres://payflow:payflow@postgres:5432/antifraud?sslmode=disable
     REDIS_URL: redis://redis:6379/0
@@ -139,6 +145,7 @@ x-disputes: &disputes
   environment: &disputes-env
     HTTP_ADDR: ":8080"
     LOG_LEVEL: info
+    OTEL_EXPORTER_OTLP_ENDPOINT: ${PAYFLOW_OTLP_ENDPOINT-http://jaeger:4317}
     SHUTDOWN_TIMEOUT: 25s
     DATABASE_URL: postgres://payflow:payflow@postgres:5432/disputes?sslmode=disable
     KAFKA_BROKERS: kafka:9092
@@ -162,6 +169,7 @@ x-settlement: &settlement
   environment: &settlement-env
     HTTP_ADDR: ":8080"
     LOG_LEVEL: info
+    OTEL_EXPORTER_OTLP_ENDPOINT: ${PAYFLOW_OTLP_ENDPOINT-http://jaeger:4317}
     SHUTDOWN_TIMEOUT: 25s
     DATABASE_URL: postgres://payflow:payflow@postgres:5432/settlement?sslmode=disable
     KAFKA_BROKERS: kafka:9092
@@ -369,6 +377,7 @@ services:
         SERVICE: bank-sim
     image: payflow/bank-sim:dev
     environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${PAYFLOW_OTLP_ENDPOINT-http://jaeger:4317}
       HTTP_ADDR: ":8080"
       BANK_NAMES: bank_a,bank_b,bank_c
       BANK_LATENCY: 150ms
@@ -493,6 +502,7 @@ services:
     environment:
       HTTP_ADDR: ":8080"
       LOG_LEVEL: info
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${PAYFLOW_OTLP_ENDPOINT-http://jaeger:4317}
       SHUTDOWN_TIMEOUT: 25s
       DATABASE_URL: postgres://payflow:payflow@postgres:5432/vault?sslmode=disable
       # Development keys for the local simulator only. Real keys never go in the repository.
