@@ -272,17 +272,6 @@ that the generated code is current and nothing breaks against `main`. Then two j
   and the migration hooks. A failed run uploads the cluster's state (pods, events, logs) as an
   artifact.
 
-Only on `main` and `v*` tags, and only after both pass, publish pushes the exact images e2e ran to
-`ghcr.io/gandalff2k/payflow-<service>`, tagged `sha-<7>`, `main`, and on a tag the version and
-`latest`. A pull request never touches GHCR.
-
-To run the published images on the cluster instead of local builds:
-
-```bash
-helm upgrade --install payflow deploy/helm/payflow -n payflow \
-  --set image.registry=ghcr.io/gandalff2k --set image.namePrefix=payflow- --set image.tag=sha-<7>
-```
-
 ## What a real service would add
 
 The banks are simulated, so approval numbers show that the mechanisms work, not what real acquirers
