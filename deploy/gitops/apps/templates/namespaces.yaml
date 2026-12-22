@@ -1,0 +1,9 @@
+{{- range list "payflow-platform" "payflow" }}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ . }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+---
+{{- end }}

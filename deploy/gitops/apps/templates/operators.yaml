@@ -1,0 +1,43 @@
+{{- $operators := list
+  (dict "name" "sealed-secrets" "namespace" "sealed-secrets" "repo" "https://bitnami.github.io/sealed-secrets" "chart" "sealed-secrets"
+    "values" (dict "keyrenewperiod" "0"))
+  (dict "name" "cnpg" "namespace" "cnpg-system" "repo" "https://cloudnative-pg.github.io/charts" "chart" "cloudnative-pg")
+  (dict "name" "strimzi" "namespace" "strimzi" "repo" "https://strimzi.io/charts/" "chart" "strimzi-kafka-operator"
+    "values" (dict "watchNamespaces" (list "payflow-platform")))
+  (dict "name" "keda" "namespace" "keda" "repo" "https://kedacore.github.io/charts" "chart" "keda")
+}}
+{{- range $operators }}
+{{ include "apps.head" (dict "name" .name "wave" 1) }}
+spec:
+  project: default
+  destination: {server: https://kubernetes.default.svc, namespace: {{ .namespace }}}
+  source:
+    repoURL: {{ .repo }}
+    chart: {{ .chart }}
+    targetRevision: {{ index $.Values.versions .name }}
+    helm:
+      releaseName: {{ .name }}
+      {{- with .values }}
+      valuesObject: {{- toYaml . | nindent 8 }}
+      {{- end }}
+  # Server-side: the CRDs do not fit in the annotation a client-side apply keeps.
+  {{- include "apps.syncPolicy" (dict "prune" true "options" (list "CreateNamespace=true" "ServerSideApply=true")) | nindent 2 }}
+---
+{{- end }}
+{{- if eq .Values.profile "laptop" }}
+{{ include "apps.head" (dict "name" "monitoring" "wave" 1) }}
+spec:
+  project: default
+  destination: {server: https://kubernetes.default.svc, namespace: payflow-platform}
+  sources:
+    - repoURL: https://prometheus-community.github.io/helm-charts
+      chart: kube-prometheus-stack
+      targetRevision: {{ .Values.versions.monitoring }}
+      helm:
+        releaseName: monitoring
+        valueFiles: [$repo/deploy/k8s/monitoring.yaml]
+    - repoURL: {{ .Values.repoURL }}
+      targetRevision: {{ .Values.revision }}
+      ref: repo
+  {{- include "apps.syncPolicy" (dict "prune" true "options" (list "ServerSideApply=true")) | nindent 2 }}
+{{- end }}

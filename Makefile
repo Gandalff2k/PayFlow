@@ -1,6 +1,6 @@
 COMPOSE := docker compose -f deploy/compose/compose.yaml
 
-.PHONY: build lint test test-integration test-integration-pgbouncer gitops-seal up down clean logs smoke proto demo demo-stop fraud-report invariants load chaos chaos-up \
+.PHONY: build lint test test-integration test-integration-pgbouncer gitops-seal gitops-up up down clean logs smoke proto demo demo-stop fraud-report invariants load chaos chaos-up \
 	k8s-tools k8s-up k8s-down k8s-lint k8s-smoke k8s-experiment k8s-load
 
 build:
@@ -78,7 +78,10 @@ k8s-tools:
 k8s-down:
 	k3d cluster delete payflow
 
-# Both charts rendered and checked against the Kubernetes schemas; CRDs (CNPG, Strimzi,
+APPLICATION_SCHEMA = -schema-location default \
+	-schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/949aa8790a8382b195262b7b0655f7c91989fb62/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
+
+# The charts rendered and checked against the Kubernetes schemas; CRDs (CNPG, Strimzi,
 # ServiceMonitor) are checked by the operators at install.
 k8s-lint:
 	helm lint deploy/helm/platform deploy/helm/payflow
@@ -86,6 +89,9 @@ k8s-lint:
 	helm template payflow deploy/helm/payflow | kubeconform -strict -summary -ignore-missing-schemas
 	helm template platform deploy/helm/platform -f deploy/k8s/ci-platform.yaml | kubeconform -strict -summary -ignore-missing-schemas
 	helm template payflow deploy/helm/payflow -f deploy/k8s/ci-payflow.yaml | kubeconform -strict -summary -ignore-missing-schemas
+	helm lint deploy/gitops/apps
+	helm template apps deploy/gitops/apps | kubeconform -strict -summary $(APPLICATION_SCHEMA)
+	helm template apps deploy/gitops/apps --set profile=ci | kubeconform -strict -summary $(APPLICATION_SCHEMA)
 
 k8s-smoke:
 	./scripts/k8s-smoke.sh
@@ -102,3 +108,8 @@ k8s-load:
 # are made. Asks for a GitHub token that can read the private images.
 gitops-seal:
 	./scripts/k8s-secrets.sh seal
+
+# An empty k3d cluster, then Argo CD installs everything from GitHub: what is pushed, with the images
+# CI published. PROFILE=ci for the small one, REVISION for another branch.
+gitops-up:
+	./scripts/gitops-up.sh

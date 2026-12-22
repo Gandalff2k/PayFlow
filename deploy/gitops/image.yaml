@@ -1,0 +1,6 @@
+# The images the GitOps cluster runs, over the payflow chart's values.
+image:
+  registry: ghcr.io/gandalff2k
+  namePrefix: payflow-
+  tag: main
+  pullSecrets: [ghcr-pull]
