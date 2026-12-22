@@ -1,0 +1,646 @@
+name: payflow
+
+x-build: &build
+  context: ../..
+  dockerfile: deploy/docker/Dockerfile
+
+# App replicas reuse the image their migrate job builds, so each service is built once.
+# PAYFLOW_OTLP_ENDPOINT= (set, empty) starts the stack without tracing.
+x-payments: &payments
+  image: payflow/payments:dev
+  pull_policy: never
+  environment: &payments-env
+    HTTP_ADDR: ":8080"
+    LOG_LEVEL: info
+    OTEL_EXPORTER_OTLP_ENDPOINT: ${PAYFLOW_OTLP_ENDPOINT-http://jaeger:4317}
+    SHUTDOWN_TIMEOUT: 25s
+    DATABASE_URL: postgres://payflow:payflow@postgres:5432/payments?sslmode=disable
+    KAFKA_BROKERS: kafka:9092
+    BANKS: bank_a=http://bank-sim:8080/banks/bank_a,bank_b=http://bank-sim:8080/banks/bank_b,bank_c=http://bank-sim:8080/banks/bank_c
+    BANK_ROUTES: EUR=bank_b,bank_c,bank_a
+    INQUIRY_SCHEDULE: 2s,2s,4s
+    ANTIFRAUD_ADDR: dns:///antifraud:9090
+    ANTIFRAUD_FAIL_CLOSED_MERCHANTS: m_strict
+    FAILOVER_DISABLED_MERCHANTS: m_shop_nofo
+    VAULT_URL: http://vault:8080
+    VAULT_API_KEY: dev-payments-vault-key
+    # bank-sim's 3DS access control server.
+    ACS_URL: http://bank-sim:8080
+    # Master keys that wrap the per-customer keys, and the HMAC key of email subjects.
+    PII_KEYS: dev1:1VPHEKXkfOdbRMTUrMZxlBmYN6ZjvMOZhWjMjsFwszw=
+    PII_ACTIVE_KEY: dev1
+    PII_SUBJECT_KEY: k7EXD20cnufbbhoT47e7ADz2ORlZ+zwI0yT8nnLS/vg=
+    # Bank breakers; BANK_BREAKERS=off make chaos-up gives the baseline without them.
+    BANK_BREAKERS: ${BANK_BREAKERS:-on}
+  depends_on:
+    payments-migrate:
+      condition: service_completed_successfully
+    kafka-init:
+      condition: service_completed_successfully
+    bank-sim:
+      condition: service_started
+    antifraud-1:
+      condition: service_started
+    antifraud-2:
+      condition: service_started
+    vault:
+      condition: service_started
+  stop_grace_period: 30s
+  restart: unless-stopped
+
+x-ledger: &ledger
+  image: payflow/ledger:dev
+  pull_policy: never
+  environment:
+    HTTP_ADDR: ":8080"
+    LOG_LEVEL: info
+    OTEL_EXPORTER_OTLP_ENDPOINT: ${PAYFLOW_OTLP_ENDPOINT-http://jaeger:4317}
+    SHUTDOWN_TIMEOUT: 25s
+    DATABASE_URL: postgres://payflow:payflow@postgres:5432/ledger?sslmode=disable
+    KAFKA_BROKERS: kafka:9092
+  depends_on:
+    ledger-migrate:
+      condition: service_completed_successfully
+    kafka-init:
+      condition: service_completed_successfully
+  stop_grace_period: 30s
+  restart: unless-stopped
+
+x-billing: &billing
+  image: payflow/billing:dev
+  pull_policy: never
+  environment:
+    HTTP_ADDR: ":8080"
+    LOG_LEVEL: info
+    OTEL_EXPORTER_OTLP_ENDPOINT: ${PAYFLOW_OTLP_ENDPOINT-http://jaeger:4317}
+    SHUTDOWN_TIMEOUT: 25s
+    DATABASE_URL: postgres://payflow:payflow@postgres:5432/billing?sslmode=disable
+    KAFKA_BROKERS: kafka:9092
+    # One simulated day is 4 s, a month 2 minutes: the fixed schedule is the real
+    # 1, 3 and 5 days. Paydays (the 1st and the 15th) every 60 s, as bank-sim funds its cards.
+    BILLING_RETRY_SCHEDULE: 4s,12s,20s
+    BILLING_RETRY_STRATEGY: ab
+    BILLING_SMART_RETRY: insufficient_funds=payday+4s;*=4s
+    BILLING_PAYDAYS: every:60s
+  depends_on:
+    billing-migrate:
+      condition: service_completed_successfully
+    kafka-init:
+      condition: service_completed_successfully
+  stop_grace_period: 30s
+  restart: unless-stopped
+
+x-webhooks: &webhooks
+  image: payflow/webhooks:dev
+  pull_policy: never
+  environment:
+    HTTP_ADDR: ":8080"
+    LOG_LEVEL: info
+    OTEL_EXPORTER_OTLP_ENDPOINT: ${PAYFLOW_OTLP_ENDPOINT-http://jaeger:4317}
+    SHUTDOWN_TIMEOUT: 25s
+    DATABASE_URL: postgres://payflow:payflow@postgres:5432/webhooks?sslmode=disable
+    KAFKA_BROKERS: kafka:9092
+    WEBHOOK_RETRY_SCHEDULE: 2s,4s,8s
+  depends_on:
+    webhooks-migrate:
+      condition: service_completed_successfully
+    kafka-init:
+      condition: service_completed_successfully
+  stop_grace_period: 30s
+  restart: unless-stopped
+
+x-antifraud: &antifraud
+  image: payflow/antifraud:dev
+  pull_policy: never
+  environment:
+    HTTP_ADDR: ":8080"
+    LOG_LEVEL: info
+    OTEL_EXPORTER_OTLP_ENDPOINT: ${PAYFLOW_OTLP_ENDPOINT-http://jaeger:4317}
+    SHUTDOWN_TIMEOUT: 25s
+    DATABASE_URL: postgres://payflow:payflow@postgres:5432/antifraud?sslmode=disable
+    REDIS_URL: redis://redis:6379/0
+    KAFKA_BROKERS: kafka:9092
+    # 3DS on every customer-initiated payment of m_shop_3ds (the baseline for risk-based 3DS), and only
+    # in the score's challenge band for m_shop_risk.
+    ANTIFRAUD_3DS_POLICY: m_shop_3ds=always;m_shop_risk=risk
+    # Rules as data: replicas poll the ruleset version; a shadow version needs this many
+    # checks before it can be activated (about 8 s of smoke's 40/s legit traffic).
+    ANTIFRAUD_RULES_POLL: 500ms
+    ANTIFRAUD_SHADOW_MIN_CHECKS: "300"
+    ANTIFRAUD_LINK_TTL: 30m
+    ANTIFRAUD_LINK_FANOUT: "50"
+  depends_on:
+    antifraud-migrate:
+      condition: service_completed_successfully
+    redis:
+      condition: service_healthy
+    kafka-init:
+      condition: service_completed_successfully
+  stop_grace_period: 30s
+  restart: unless-stopped
+
+x-disputes: &disputes
+  image: payflow/disputes:dev
+  pull_policy: never
+  environment: &disputes-env
+    HTTP_ADDR: ":8080"
+    LOG_LEVEL: info
+    OTEL_EXPORTER_OTLP_ENDPOINT: ${PAYFLOW_OTLP_ENDPOINT-http://jaeger:4317}
+    SHUTDOWN_TIMEOUT: 25s
+    DATABASE_URL: postgres://payflow:payflow@postgres:5432/disputes?sslmode=disable
+    KAFKA_BROKERS: kafka:9092
+    PAYMENTS_URL: http://payments-1:8080
+    BILLING_URL: http://billing-1:8080
+    LEDGER_URL: http://ledger-1:8080
+    BANKSIM_URL: http://bank-sim:8080
+    BANKS: bank_a,bank_b,bank_c
+    DISPUTES_POLL_INTERVAL: 2s
+  depends_on:
+    disputes-migrate:
+      condition: service_completed_successfully
+    kafka-init:
+      condition: service_completed_successfully
+  stop_grace_period: 30s
+  restart: unless-stopped
+
+x-settlement: &settlement
+  image: payflow/settlement:dev
+  pull_policy: never
+  environment: &settlement-env
+    HTTP_ADDR: ":8080"
+    LOG_LEVEL: info
+    OTEL_EXPORTER_OTLP_ENDPOINT: ${PAYFLOW_OTLP_ENDPOINT-http://jaeger:4317}
+    SHUTDOWN_TIMEOUT: 25s
+    DATABASE_URL: postgres://payflow:payflow@postgres:5432/settlement?sslmode=disable
+    KAFKA_BROKERS: kafka:9092
+    LEDGER_URL: http://ledger-1:8080
+    BANKSIM_URL: http://bank-sim:8080
+    PAYOUT_RAIL_URL: http://bank-sim:8080
+    BANKS: bank_a,bank_b,bank_c
+    # Settlement time in minutes instead of days. SETTLEMENT_PERIOD and FILE_DELAY
+    # must equal bank-sim's. One grace period instead of two keeps smoke a period shorter; it
+    # still covers an item that falls just across a period boundary.
+    SETTLEMENT_PERIOD: 2m
+    FILE_DELAY: 10s
+    SETTLEMENT_GRACE_PERIODS: "1"
+    PAYOUT_INTERVAL: 3m
+  depends_on:
+    settlement-migrate:
+      condition: service_completed_successfully
+    kafka-init:
+      condition: service_completed_successfully
+  stop_grace_period: 30s
+  restart: unless-stopped
+
+services:
+  postgres:
+    image: postgres:17.6
+    # Every service's pools together reach about 160 connections at full load (payments alone 2 ×
+    # 28 in its API and worker pools); the default 100 refused new connections in the first
+    # 200 RPS run.
+    command: ["postgres", "-c", "max_connections=300"]
+    environment:
+      POSTGRES_USER: payflow
+      POSTGRES_PASSWORD: payflow
+      POSTGRES_DB: payflow
+    ports:
+      - "15432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U payflow -d payflow"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  kafka:
+    image: apache/kafka:4.1.0
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093,EXTERNAL://:29092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_NUM_PARTITIONS: 12
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    ports:
+      - "29092:29092"
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 20
+
+  kafka-ui:
+    image: kafbat/kafka-ui:v1.3.0
+    environment:
+      KAFKA_CLUSTERS_0_NAME: payflow
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+    ports:
+      - "18090:8080"
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  redis:
+    image: redis:7.4.5
+    ports:
+      - "16379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      # k6 writes its results here during load runs.
+      - --web.enable-remote-write-receiver
+    ports:
+      - "19090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+
+  grafana:
+    image: grafana/grafana:12.1.1
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+    ports:
+      - "13000:3000"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ../helm/platform/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      - prometheus
+
+  jaeger:
+    image: jaegertracing/jaeger:2.10.0
+    ports:
+      - "16686:16686"
+      - "4317:4317"
+      - "4318:4318"
+
+  kafka-init:
+    image: apache/kafka:4.1.0
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -e
+        topics=/opt/kafka/bin/kafka-topics.sh
+        $$topics --bootstrap-server kafka:9092 --create --if-not-exists --topic payments.events \
+          --partitions 12 --config retention.ms=604800000
+        $$topics --bootstrap-server kafka:9092 --create --if-not-exists --topic billing.events \
+          --partitions 12 --config retention.ms=604800000
+        $$topics --bootstrap-server kafka:9092 --create --if-not-exists --topic disputes.events \
+          --partitions 12 --config retention.ms=2592000000
+        $$topics --bootstrap-server kafka:9092 --create --if-not-exists --topic settlement.events \
+          --partitions 12 --config retention.ms=2592000000
+        $$topics --bootstrap-server kafka:9092 --create --if-not-exists --topic customers.events \
+          --partitions 12 --config retention.ms=604800000
+        for dlq in payments.events.dlq.ledger payments.events.dlq.billing payments.events.dlq.webhooks \
+                   payments.events.dlq.antifraud-declines \
+                   billing.events.dlq.payments billing.events.dlq.webhooks \
+                   disputes.events.dlq.payments-disputes disputes.events.dlq.antifraud-disputes \
+                   disputes.events.dlq.billing disputes.events.dlq.webhooks \
+                   settlement.events.dlq.webhooks \
+                   customers.events.dlq.payments-erasures customers.events.dlq.antifraud-erasures; do
+          $$topics --bootstrap-server kafka:9092 --create --if-not-exists --topic "$$dlq" \
+            --partitions 1 --config retention.ms=2592000000
+        done
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  payments-migrate:
+    build:
+      <<: *build
+      args:
+        SERVICE: payments
+    image: payflow/payments:dev
+    command: ["migrate"]
+    environment: *payments-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  payments-1:
+    <<: *payments
+    ports:
+      - "18081:8080"
+
+  payments-2:
+    <<: *payments
+    ports:
+      - "18082:8080"
+
+  ledger-migrate:
+    build:
+      <<: *build
+      args:
+        SERVICE: ledger
+    image: payflow/ledger:dev
+    command: ["migrate"]
+    environment:
+      DATABASE_URL: postgres://payflow:payflow@postgres:5432/ledger?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  ledger-1:
+    <<: *ledger
+    ports:
+      - "18083:8080"
+
+  ledger-2:
+    <<: *ledger
+    ports:
+      - "18084:8080"
+
+  bank-sim:
+    build:
+      <<: *build
+      args:
+        SERVICE: bank-sim
+    image: payflow/bank-sim:dev
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${PAYFLOW_OTLP_ENDPOINT-http://jaeger:4317}
+      HTTP_ADDR: ":8080"
+      BANK_NAMES: bank_a,bank_b,bank_c
+      BANK_LATENCY: 150ms
+      # Longer than BANK_TIMEOUT plus the first inquiry delay: the first inquiry finds the
+      # charge still pending, the second finds it approved.
+      BANK_SLOW_DELAY: 6s
+      # A share of plain approving cards each bank declines on its own, so failover has
+      # something to win.
+      BANK_PROFILES: bank_a=do_not_honor:0.08;bank_b=do_not_honor:0.03
+      # Dispute time in minutes instead of days.
+      CHARGEBACK_DELAY: 30s
+      CHARGEBACK_RESPOND_WITHIN: 2m
+      DISPUTE_DECISION_DELAY: 20s
+      # Settlement files every two minutes; must equal settlement's.
+      SETTLEMENT_PERIOD: 2m
+      FILE_DELAY: 10s
+      BANK_ACQUIRER_FEES: bank_a=150;bank_b=120;bank_c=180
+      # Issuer state: payday cards funded every 60 s (billing's BILLING_PAYDAYS),
+      # up to a simulated day late; cooldown cards decline for a simulated day.
+      BANK_PAYDAY_CYCLE: 60s
+      BANK_PAYDAY_JITTER: 4s
+      BANK_COOLDOWN: 4s
+      ACS_CHALLENGE_TTL: 20s
+      ACS_PUBLIC_URL: http://localhost:18089
+    ports:
+      - "18089:8080"
+    restart: unless-stopped
+
+  billing-migrate:
+    build:
+      <<: *build
+      args:
+        SERVICE: billing
+    image: payflow/billing:dev
+    command: ["migrate"]
+    environment:
+      DATABASE_URL: postgres://payflow:payflow@postgres:5432/billing?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  billing-1:
+    <<: *billing
+    ports:
+      - "18085:8080"
+
+  billing-2:
+    <<: *billing
+    ports:
+      - "18086:8080"
+
+  webhooks-migrate:
+    build:
+      <<: *build
+      args:
+        SERVICE: webhooks
+    image: payflow/webhooks:dev
+    command: ["migrate"]
+    environment:
+      DATABASE_URL: postgres://payflow:payflow@postgres:5432/webhooks?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  webhooks-1:
+    <<: *webhooks
+    ports:
+      - "18087:8080"
+
+  webhooks-2:
+    <<: *webhooks
+    ports:
+      - "18088:8080"
+
+  antifraud-migrate:
+    build:
+      <<: *build
+      args:
+        SERVICE: antifraud
+    image: payflow/antifraud:dev
+    command: ["migrate"]
+    environment:
+      DATABASE_URL: postgres://payflow:payflow@postgres:5432/antifraud?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # Both answer to the name "antifraud", so payments' dns:/// target resolves to both and its gRPC
+  # client balances over them.
+  antifraud-1:
+    <<: *antifraud
+    networks:
+      default:
+        aliases: [antifraud]
+    ports:
+      - "18092:8080"
+
+  antifraud-2:
+    <<: *antifraud
+    networks:
+      default:
+        aliases: [antifraud]
+    ports:
+      - "18093:8080"
+
+  vault-migrate:
+    build:
+      <<: *build
+      args:
+        SERVICE: vault
+    image: payflow/vault:dev
+    command: ["migrate"]
+    environment:
+      DATABASE_URL: postgres://payflow:payflow@postgres:5432/vault?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  vault:
+    image: payflow/vault:dev
+    pull_policy: never
+    environment:
+      HTTP_ADDR: ":8080"
+      LOG_LEVEL: info
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${PAYFLOW_OTLP_ENDPOINT-http://jaeger:4317}
+      SHUTDOWN_TIMEOUT: 25s
+      DATABASE_URL: postgres://payflow:payflow@postgres:5432/vault?sslmode=disable
+      # Development keys for the local simulator only. Real keys never go in the repository.
+      VAULT_KEYS: dev1:M2u3ESlcuRay8zJsrF0p5c1EncP21huy/bhZCFB9Gqk=
+      VAULT_ACTIVE_KEY: dev1
+      VAULT_FINGERPRINT_KEY: 3p99JsinIjL0WK9cq/GvCZCTtOmsjRMcPOIeiVj6+cY=
+      VAULT_CALLERS: payments:dev-payments-vault-key
+    ports:
+      - "18095:8080"
+    depends_on:
+      vault-migrate:
+        condition: service_completed_successfully
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  disputes-migrate:
+    build:
+      <<: *build
+      args:
+        SERVICE: disputes
+    image: payflow/disputes:dev
+    command: ["migrate"]
+    environment: *disputes-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  disputes-1:
+    <<: *disputes
+    ports:
+      - "18096:8080"
+
+  disputes-2:
+    <<: *disputes
+    ports:
+      - "18097:8080"
+
+  settlement-migrate:
+    build:
+      <<: *build
+      args:
+        SERVICE: settlement
+    image: payflow/settlement:dev
+    command: ["migrate"]
+    environment: *settlement-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  settlement-1:
+    <<: *settlement
+    ports:
+      - "18098:8080"
+
+  settlement-2:
+    <<: *settlement
+    ports:
+      - "18099:8080"
+
+  trafficgen:
+    build:
+      <<: *build
+      args:
+        SERVICE: trafficgen
+    image: payflow/trafficgen:dev
+    environment:
+      HTTP_ADDR: ":8080"
+      PAYMENTS_URLS: http://payments-1:8080,http://payments-2:8080
+      VAULT_URL: http://vault:8080
+      BILLING_URL: http://billing-1:8080
+      # The customer on a 3DS challenge reads the code from bank-sim.
+      BANKSIM_URL: http://bank-sim:8080
+    ports:
+      - "18094:8080"
+    depends_on:
+      - payments-1
+      - payments-2
+      - vault
+      - billing-1
+      - bank-sim
+    restart: unless-stopped
+
+  # Load runs: make load SCENARIO=steady|ramp|soak. Not started by make up.
+  k6:
+    image: grafana/k6:1.0.0
+    profiles: ["load"]
+    command: ["run", "-o", "experimental-prometheus-rw", "/load/payments.js"]
+    environment:
+      SCENARIO: steady
+      K6_PROMETHEUS_RW_SERVER_URL: http://prometheus:9090/api/v1/write
+      K6_PROMETHEUS_RW_TREND_STATS: p(50),p(95),p(99)
+    volumes:
+      - ../load:/load:ro
+    depends_on:
+      - payments-1
+      - payments-2
+      - vault
+
+  merchant-sim:
+    build:
+      <<: *build
+      args:
+        SERVICE: merchant-sim
+    image: payflow/merchant-sim:dev
+    environment:
+      HTTP_ADDR: ":8080"
+    ports:
+      - "18091:8080"
+    restart: unless-stopped
+
+  console:
+    build:
+      <<: *build
+      args:
+        SERVICE: console
+    image: payflow/console:dev
+    environment:
+      HTTP_ADDR: ":8080"
+      PAYMENTS_URL: http://payments-1:8080
+      LEDGER_URL: http://ledger-1:8080
+      BILLING_URL: http://billing-1:8080
+      WEBHOOKS_URL: http://webhooks-1:8080
+      BANK_SIM_URL: http://bank-sim:8080
+      MERCHANT_SIM_URL: http://merchant-sim:8080
+      ANTIFRAUD_URL: http://antifraud-1:8080
+      TRAFFICGEN_URL: http://trafficgen:8080
+      VAULT_URL: http://vault:8080
+      DISPUTES_URL: http://disputes-1:8080
+      SETTLEMENT_URL: http://settlement-1:8080
+    ports:
+      - "18080:8080"
+    depends_on:
+      - payments-1
+      - ledger-1
+      - billing-1
+      - webhooks-1
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  kafka-data:

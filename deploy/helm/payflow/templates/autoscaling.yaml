@@ -1,0 +1,45 @@
+{{- if .Values.autoscaling.enabled }}
+{{- range $name, $entry := .Values.services }}
+{{- $svc := include "payflow.svc" (dict "root" $ "svc" $entry) | fromYaml }}
+{{- with $svc.hpa }}
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ $name }}
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: {{ $name }}}
+  minReplicas: {{ .min }}
+  maxReplicas: {{ .max }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: {type: Utilization, averageUtilization: {{ .cpu }}}
+  behavior: {{- include "payflow.scalingBehavior" $ | nindent 4 }}
+---
+{{- end }}
+{{- with $svc.keda }}
+# KEDA reads the group's lag from Kafka and drives an HPA of its own. Without a topic it sums the
+# lag over every topic the group consumes.
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: {{ $name }}
+spec:
+  scaleTargetRef: {name: {{ $name }}}
+  minReplicaCount: {{ .min }}
+  maxReplicaCount: {{ .max }}
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior: {{- include "payflow.scalingBehavior" $ | nindent 8 }}
+  triggers:
+    - type: kafka
+      metadata:
+        bootstrapServers: {{ $.Values.platform.kafka }}
+        consumerGroup: {{ .group }}
+        lagThreshold: {{ .lag | quote }}
+        offsetResetPolicy: earliest
+---
+{{- end }}
+{{- end }}
+{{- end }}

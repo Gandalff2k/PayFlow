@@ -1,0 +1,813 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PayFlow console</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --text:#1c2230; --muted:#6b7280; --line:#e3e6eb; --accent:#2f5bea;
+          --ok:#1a7f4b; --bad:#b42318; --warn:#a15c00; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#14171c; --card:#1c2027; --text:#e6e8ec; --muted:#9aa3af; --line:#2c323b; --accent:#7c9bff;
+            --ok:#4cc38a; --bad:#ff7b72; --warn:#e3a33b; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui, sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; gap:16px; align-items:center; padding:12px 16px; border-bottom:1px solid var(--line); background:var(--card); flex-wrap:wrap; }
+  header h1 { font-size:16px; margin:0 12px 0 0; }
+  nav button { background:none; border:0; color:var(--muted); font:inherit; padding:6px 8px; cursor:pointer; border-radius:6px; }
+  nav button.active { color:var(--text); background:var(--bg); }
+  main { max-width:960px; margin:0 auto; padding:16px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; margin-bottom:16px; }
+  label { display:block; color:var(--muted); font-size:12px; margin:8px 0 4px; }
+  input, select { font:inherit; padding:7px 9px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--text); width:100%; }
+  .row { display:grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap:12px; }
+  button.primary { margin-top:12px; background:var(--accent); color:#fff; border:0; padding:8px 14px; border-radius:6px; font:inherit; cursor:pointer; }
+  table { width:100%; border-collapse:collapse; }
+  th, td { text-align:left; padding:7px 6px; border-bottom:1px solid var(--line); font-variant-numeric: tabular-nums; }
+  th { color:var(--muted); font-weight:500; font-size:12px; }
+  tr.click { cursor:pointer; } tr.click:hover { background:var(--bg); }
+  .mono { font-family: ui-monospace, monospace; font-size:12px; }
+  .s-captured, .s-completed { color:var(--ok); } .s-declined, .s-failed { color:var(--bad); }
+  .s-processing, .s-pending { color:var(--warn); } .s-refunded, .s-partially_refunded { color:var(--accent); }
+  pre { background:var(--bg); padding:10px; border-radius:6px; overflow:auto; font-size:12px; margin:6px 0 0; }
+  .timeline li { margin-bottom:10px; }
+  .muted { color:var(--muted); }
+  .hidden { display:none; }
+  .table-wrap { overflow-x:auto; }
+</style>
+</head>
+<body>
+<header>
+  <h1>PayFlow</h1>
+  <nav>
+    <button data-tab="create" class="active">New payment</button>
+    <button data-tab="list">Payments</button>
+    <button data-tab="balances">Balances</button>
+    <button data-tab="subs">Subscriptions</button>
+    <button data-tab="webhooks">Webhooks</button>
+    <button data-tab="banks">Banks</button>
+    <button data-tab="fraud">Fraud</button>
+    <button data-tab="rules">Rules</button>
+    <button data-tab="disputes">Disputes</button>
+    <button data-tab="settlement">Settlement</button>
+  </nav>
+  <div style="margin-left:auto; min-width:160px">
+    <select id="merchant"><option>m_demo_1</option><option>m_demo_2</option><option>m_shop</option><option>m_shop_nofo</option><option>m_strict</option></select>
+  </div>
+</header>
+<main>
+  <section id="tab-create" class="card">
+    <div class="row">
+      <div><label>Amount (minor units)</label><input id="amount" type="number" min="1" value="1099"></div>
+      <div><label>Currency</label><select id="currency"><option>USD</option><option>EUR</option><option>GBP</option><option>UAH</option><option>JPY</option><option>KWD</option></select></div>
+      <div><label>Test card</label>
+        <select id="card">
+          <option value="4242424242424242">4242 4242 4242 4242 — approved</option>
+          <option value="4000000000009995">4000 0000 0000 9995 — insufficient funds (soft)</option>
+          <option value="4000000000000002">4000 0000 0000 0002 — do not honor (soft)</option>
+          <option value="4000000000009979">4000 0000 0000 9979 — stolen card (hard)</option>
+          <option value="sim:04">simulator card — bank times out (202)</option>
+          <option value="sim:00">simulator card — a new approving card each time</option>
+          <option value="sim:06">simulator card — approved, then a fraud chargeback (lost if contested)</option>
+          <option value="sim:07">simulator card — approved, then a "not received" chargeback (won if contested)</option>
+          <option value="sim:10">simulator card — the issuer requires 3DS (step-up challenge)</option>
+          <option value="script:do_not_honor,approved">scripted: bank_a declines, bank_b approves (failover)</option>
+          <option value="script:slow,approved">scripted: approves after the timeout (inquiry captures it)</option>
+          <option value="script:lost,approved">scripted: lost, the bank never receives it (reversal)</option>
+          <option value="typed">the card number typed on the right</option>
+        </select></div>
+      <div><label>Card number (test cards only)</label><input id="card-typed" placeholder="4242424242424242" autocomplete="off"></div>
+    </div>
+    <p class="muted">The card goes to vault first; payments gets only the token. Simulator cards start with 999999.</p>
+    <div class="row">
+      <div><label>Customer email</label><input id="cust-email" value="jane@example.com"></div>
+      <div><label>Customer IP</label><input id="cust-ip" value="203.0.113.7"></div>
+      <div><label>Device id</label><input id="cust-device" value="dev_console"></div>
+    </div>
+    <p class="muted">Antifraud declines the 4th distinct card from one device (or the 6th from one IP) within 10 minutes. Merchant <code>m_shop_3ds</code> challenges every payment with 3DS.</p>
+    <label>Description</label><input id="description" value="Order 42">
+    <button class="primary" id="pay">Pay</button>
+    <p class="muted">Each submit gets a new Idempotency-Key (a double click reuses it); "Replay last" resends the previous one.</p>
+    <button id="replay" class="primary" style="background:var(--muted)" disabled>Replay last</button>
+    <pre id="create-result" class="hidden"></pre>
+  </section>
+
+  <section id="tab-list" class="card hidden">
+    <label>Bank</label><select id="list-bank"><option value="">any</option><option>bank_a</option><option>bank_b</option><option>bank_c</option></select>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Created</th><th>Status</th><th>Amount</th><th>Fee</th><th>Refunded</th><th>Bank</th><th>Score</th><th>3DS</th><th>Id</th></tr></thead>
+      <tbody id="payments"></tbody>
+    </table></div>
+  </section>
+
+  <section id="tab-detail" class="card hidden">
+    <div id="detail"></div>
+    <div id="threeds" class="hidden">
+      <h3>3DS challenge (you are the customer)</h3>
+      <p class="muted">The code is what the cardholder's phone would get. Answer it, or a wrong one, then confirm as the merchant would when the customer comes back. Do nothing, and the deadline sweep declines it (or charges it, if it was passed).</p>
+      <button class="primary" id="3ds-pass">Enter the right code</button>
+      <button class="primary" id="3ds-fail" style="background:var(--bad)">Enter a wrong code</button>
+      <button class="primary" id="3ds-confirm" style="background:var(--muted)">Confirm</button>
+      <pre id="3ds-result" class="hidden"></pre>
+    </div>
+    <h3>Refund</h3>
+    <div class="row">
+      <div><label>Amount (empty = the rest)</label><input id="refund-amount" type="number" min="1"></div>
+      <div><label>Reason</label><input id="refund-reason" value="requested_by_customer"></div>
+    </div>
+    <button class="primary" id="refund">Refund</button>
+    <pre id="refund-result" class="hidden"></pre>
+    <h3>Chargeback (bank-sim)</h3>
+    <div class="row">
+      <div><label>Reason</label><select id="cb-reason"><option>fraudulent</option><option>product_not_received</option><option>duplicate</option><option>subscription_canceled</option><option>general</option></select></div>
+      <div><label>If contested, the bank decides</label><select id="cb-outcome"><option>won</option><option>lost</option></select></div>
+      <div><label>Merchant must answer within</label><input id="cb-within" value="2m"></div>
+    </div>
+    <button class="primary" id="chargeback" style="background:var(--warn)">Open chargeback</button>
+    <pre id="chargeback-result" class="hidden"></pre>
+    <h3>Timeline</h3>
+    <ol class="timeline" id="timeline"></ol>
+  </section>
+
+  <section id="tab-fraud" class="hidden">
+    <div class="card">
+      <h3>Traffic generator</h3>
+      <table><thead><tr><th>Scenario</th><th>Label</th><th>Rate (payments/s)</th><th></th></tr></thead><tbody id="scenarios"></tbody></table>
+      <p class="muted">legit: 1000 customers alternating between m_shop (failover) and m_shop_nofo (no failover).
+        card_testing: bursts of 15 new cards from one device and IP. fraud_ring: a new device and stolen card each time, a few shared emails.
+        *_3ds and *_risk: the same traffic on m_shop_3ds (3DS always) and m_shop_risk (3DS in the challenge band). Live quality numbers are on the Grafana dashboard.</p>
+    </div>
+    <div class="card">
+      <h3>Blocklist</h3>
+      <div class="row">
+        <div><label>Kind</label><select id="bl-kind"><option>email</option><option>device</option><option>ip</option><option>card</option></select></div>
+        <div><label>Value</label><input id="bl-value"></div>
+        <div><label>Reason</label><input id="bl-reason" value="manual"></div>
+      </div>
+      <p class="muted">A card is blocked by its fingerprint (from the decisions below), so every token of that card is blocked.</p>
+      <button class="primary" id="bl-add">Block</button>
+      <table><thead><tr><th>Kind</th><th>Value</th><th>Reason</th><th></th></tr></thead><tbody id="blocklist"></tbody></table>
+    </div>
+    <div class="card">
+      <h3>Latest decisions for this merchant</h3>
+      <div class="table-wrap"><table><thead><tr><th>Time</th><th>Decision</th><th>Score</th><th>Shadow</th><th>Rules</th><th>Card fingerprint</th><th>Device</th><th>IP</th><th>Cards (device / ip)</th><th>Latency</th><th>Payment</th></tr></thead>
+      <tbody id="decisions"></tbody></table></div>
+    </div>
+  </section>
+
+  <section id="tab-rules" class="hidden">
+    <div class="card">
+      <h3>Rule versions</h3>
+      <p class="muted">A new version starts in shadow: evaluated on every check, recorded, never deciding. It can be activated after <span id="min-shadow">?</span> checks; the version it replaces is retired. Precision and recall need labels: <code>make fraud-report</code>.</p>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Rule</th><th>Version</th><th>Mode</th><th>Kind</th><th>Params</th><th>Action</th><th>Applies to</th><th>Checks seen</th><th>Hits</th><th></th></tr></thead>
+        <tbody id="rules"></tbody>
+      </table></div>
+      <pre id="rule-result" class="hidden"></pre>
+    </div>
+    <div class="card">
+      <h3>New version (in shadow)</h3>
+      <div class="row">
+        <div><label>Rule id</label><input id="rule-id" value="device_declines"></div>
+        <div><label>Kind</label><select id="rule-kind"><option>velocity</option><option>list</option><option>amount</option><option>link</option></select></div>
+        <div><label>Action</label><select id="rule-action"><option>score</option><option>decline</option></select></div>
+        <div><label>Weight (score rules)</label><input id="rule-weight" type="number" min="0" max="100" value="40"></div>
+        <div><label>Applies to</label><select id="rule-applies"><option>all</option><option>cit</option><option>mit</option></select></div>
+      </div>
+      <label>Params (JSON)</label><input id="rule-params" value='{"key": "device", "count": "declines", "window": "10m", "threshold": 2}'>
+      <p class="muted">velocity: key card|device|ip|email, count distinct_cards|attempts|declines, window, threshold (fires above it) · list: entities · amount: currency, threshold_minor · link: max_hops 1..2</p>
+      <label>Note</label><input id="rule-note" value="">
+      <button class="primary" id="rule-create">Create in shadow</button>
+    </div>
+    <div class="card">
+      <h3>Scoring</h3>
+      <p class="muted">Score = sum of the weights of the score rules that fired (max 100). At or above decline_at: decline. At or above challenge_at: 3DS for a merchant with the risk policy (m_shop_risk), approve otherwise.</p>
+      <div class="row">
+        <div><label>challenge_at</label><input id="sc-challenge" type="number" min="1" max="100"></div>
+        <div><label>decline_at</label><input id="sc-decline" type="number" min="1" max="100"></div>
+      </div>
+      <button class="primary" id="sc-save">Save thresholds</button>
+    </div>
+  </section>
+
+  <section id="tab-disputes" class="hidden">
+    <div class="card table-wrap">
+      <label><input type="checkbox" id="disputes-all"> All merchants (ops view, includes unmatched chargebacks)</label>
+      <table><thead><tr><th>Opened</th><th>Merchant</th><th>Status</th><th>Funds</th><th>Amount</th><th>Reason</th><th>Respond by</th><th>Payment</th></tr></thead>
+      <tbody id="disputes"></tbody></table>
+      <p class="muted">A chargeback from the bank's feed: disputes finds the payment, freezes the amount in the ledger and
+        waits for the merchant. Silence until "respond by" loses the dispute.</p>
+    </div>
+    <div class="card hidden" id="dispute-card">
+      <div id="dispute-detail"></div>
+      <label>Evidence</label><input id="dispute-evidence" value="Delivered to the customer, tracking 1Z999">
+      <button class="primary" id="dispute-contest">Contest</button>
+      <button class="primary" id="dispute-accept" style="background:var(--bad)">Accept</button>
+      <pre id="dispute-result" class="hidden"></pre>
+      <h3>Saga steps</h3>
+      <table><thead><tr><th>Step</th><th>Status</th><th>Attempts</th><th>Created</th><th>Done</th><th>Last error</th></tr></thead><tbody id="dispute-steps"></tbody></table>
+      <h3>Evidence collected</h3>
+      <pre id="dispute-evidence-json"></pre>
+    </div>
+  </section>
+
+  <section id="tab-settlement" class="hidden">
+    <div class="card table-wrap">
+      <h3>Settlement files (all banks)</h3>
+      <table><thead><tr><th>Bank</th><th>Period</th><th>Status</th><th>Lines</th><th>Matched</th><th>Discrepancies</th><th>Gross / fee / net</th><th>File</th></tr></thead>
+      <tbody id="settlement-files"></tbody></table>
+      <p class="muted">Each bank's file for a business period, reconciled against the ledger's receivable postings.
+        A matched capture moves from pending to available; lines that do not match are held as discrepancies.</p>
+    </div>
+    <div class="card table-wrap">
+      <h3 id="discrepancies-title">Open discrepancies</h3>
+      <table><thead><tr><th>Found</th><th>Bank</th><th>Kind</th><th>Item</th><th>Expected</th><th>Actual</th><th>Status</th><th>Payment</th></tr></thead>
+      <tbody id="settlement-discrepancies"></tbody></table>
+    </div>
+    <div class="card table-wrap">
+      <h3>Payouts for this merchant</h3>
+      <button class="primary" id="payout-now">Run payouts now</button>
+      <label><input type="checkbox" id="payout-fail"> Rail rejects this merchant's payouts (account_closed)</label>
+      <table><thead><tr><th>Started</th><th>Amount</th><th>Status</th><th>Rail ref / code</th></tr></thead>
+      <tbody id="payouts"></tbody></table>
+    </div>
+  </section>
+
+  <section id="tab-banks" class="card hidden">
+    <table><thead><tr><th>Bank</th><th>Mode</th><th></th></tr></thead><tbody id="banks"></tbody></table>
+    <p class="muted">down: every charge declines with processing_error, so payments fail over to the next bank.
+      slow: every charge answers after the timeout, so payments inquire instead of failing over.</p>
+  </section>
+
+  <section id="tab-balances" class="card hidden">
+    <table><thead><tr><th>Currency</th><th>Pending (bank not settled yet)</th><th>Available</th><th>Reserved (open disputes)</th><th>In transit (payouts)</th></tr></thead><tbody id="balances"></tbody></table>
+    <p class="muted">From the ledger: captured amounts minus fees, refunds and lost disputes with their fee. Fees are not returned on refunds.
+      A capture stays pending until its bank's settlement file confirms it; only available money is paid out.</p>
+  </section>
+  <section id="tab-subs" class="hidden">
+    <div class="card">
+      <h3>New plan</h3>
+      <div class="row">
+        <div><label>Name</label><input id="plan-name" value="Pro"></div>
+        <div><label>Amount (minor units)</label><input id="plan-amount" type="number" min="1" value="999"></div>
+        <div><label>Currency</label><select id="plan-currency"><option>USD</option><option>EUR</option><option>UAH</option></select></div>
+        <div><label>Every</label><input id="plan-count" type="number" min="1" value="1"></div>
+        <div><label>Interval</label><select id="plan-interval"><option>minute</option><option>day</option><option>month</option></select></div>
+      </div>
+      <button class="primary" id="create-plan">Create plan</button>
+    </div>
+    <div class="card">
+      <h3>New subscription</h3>
+      <div class="row">
+        <div><label>Plan</label><select id="sub-plan"></select></div>
+        <div><label>Customer</label><input id="sub-customer" value="cus_42"></div>
+        <div><label>Card</label>
+          <select id="sub-card">
+            <option value="script:approved,insufficient_funds,approved">scripted: ok → insufficient funds → ok (retry demo)</option>
+            <option value="4242424242424242">4242 4242 4242 4242 — always approved</option>
+            <option value="4000000000009995">4000 0000 0000 9995 — soft declines</option>
+            <option value="4000000000009979">4000 0000 0000 9979 — hard decline</option>
+            <option value="sim:06">simulator card — paid, then a fraud chargeback (cancels on loss)</option>
+            <option value="sim:08">payday card — pays while its balance covers the plan, funded every 60 s</option>
+            <option value="sim:09">cooldown card — declined, then paid a simulated day later</option>
+          </select></div>
+      </div>
+      <button class="primary" id="create-sub">Subscribe</button>
+      <pre id="sub-result" class="hidden"></pre>
+    </div>
+    <div class="card">
+      <h3>Retry strategies</h3>
+      <p class="muted">Renewals whose first attempt was declined, by the subscription's retry group. Recovered = captured by a retry. Open periods still wait for a retry and are left out of the rates.</p>
+      <div class="row"><div><label>Customer prefix (trafficgen: payday-, cooldown-, broke-, good-, hard-)</label><input id="retry-prefix" value=""></div></div>
+      <button class="primary" id="retry-refresh">Refresh</button>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Strategy</th><th>Currency</th><th>Failed</th><th>Recovered</th><th>Recovery rate</th><th>Retries</th><th>Retries / recovery</th><th>Median time to recover</th><th>Open</th></tr></thead>
+        <tbody id="retry-report"></tbody>
+      </table></div>
+    </div>
+    <div class="card table-wrap">
+      <table>
+        <thead><tr><th>Created</th><th>Status</th><th>Retry group</th><th>Amount</th><th>Paid periods</th><th>Next renewal</th><th>Id</th></tr></thead>
+        <tbody id="subs"></tbody>
+      </table>
+    </div>
+    <div class="card hidden" id="sub-detail-card">
+      <div id="sub-detail"></div>
+      <button class="primary" id="cancel-sub" style="background:var(--bad)">Cancel subscription</button>
+      <h3>Renewals</h3>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Period</th><th>Attempt</th><th>Status</th><th>Decline</th><th>Payment</th></tr></thead>
+        <tbody id="renewals"></tbody>
+      </table></div>
+    </div>
+  </section>
+
+  <section id="tab-webhooks" class="hidden">
+    <div class="card">
+      <p class="muted">Connects merchant-sim as this merchant's webhook endpoint and hands it the signing secret.</p>
+      <button class="primary" id="connect-sim">Connect merchant-sim</button>
+      <span id="endpoints" class="muted"></span>
+      <div class="row">
+        <div><label>Make merchant-sim fail the next N deliveries</label><input id="fail-next" type="number" min="0" value="2"></div>
+      </div>
+      <button class="primary" id="set-failures" style="background:var(--muted)">Apply</button>
+    </div>
+    <div class="card table-wrap">
+      <h3>Deliveries</h3>
+      <table><thead><tr><th>Created</th><th>Event</th><th>Status</th><th>Attempts</th></tr></thead><tbody id="deliveries"></tbody></table>
+    </div>
+    <div class="card table-wrap">
+      <h3>Received by merchant-sim</h3>
+      <table><thead><tr><th>At</th><th>Event</th><th>Signature</th><th>Answered</th></tr></thead><tbody id="received"></tbody></table>
+    </div>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const exps = { USD:2, EUR:2, GBP:2, UAH:2, JPY:0, KWD:3 };
+const fmt = (a) => a ? (a.minor / 10 ** exps[a.currency]).toFixed(exps[a.currency]) + " " + a.currency : "—";
+const merchant = () => $("merchant").value;
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;" }[c]));
+let current = null, lastCreate = null, timer = null;
+// A click while the previous submit is still in flight reuses its key, so a double click is a replay.
+const inFlight = {};
+const submitKey = (form) => inFlight[form] ??= crypto.randomUUID();
+const tokenForKey = {};
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, { ...opts, headers: { "Content-Type": "application/json", "X-Merchant-Id": merchant(), ...(opts.headers || {}) } });
+  const text = await res.text();
+  let body; try { body = JSON.parse(text); } catch { body = text; }
+  return { status: res.status, body };
+}
+
+function show(tab) {
+  for (const s of document.querySelectorAll("main > section")) s.classList.toggle("hidden", s.id !== "tab-" + tab);
+  for (const b of document.querySelectorAll("nav button")) b.classList.toggle("active", b.dataset.tab === tab);
+  clearInterval(timer);
+  if (tab === "list") { loadList(); timer = setInterval(loadList, 2000); }
+  if (tab === "balances") { loadBalances(); timer = setInterval(loadBalances, 2000); }
+  if (tab === "detail") { timer = setInterval(() => loadDetail(current), 2000); }
+  if (tab === "subs") { loadPlans(); loadSubs(); loadRetryReport(); timer = setInterval(loadSubs, 2000); }
+  if (tab === "webhooks") { loadWebhooks(); timer = setInterval(loadWebhooks, 2000); }
+  if (tab === "banks") loadBanks();
+  if (tab === "fraud") { loadFraud(); timer = setInterval(loadFraud, 2000); }
+  if (tab === "rules") { loadRules(); loadScoring(); timer = setInterval(loadRules, 2000); }
+  if (tab === "disputes") { loadDisputes(); timer = setInterval(loadDisputes, 2000); }
+  if (tab === "settlement") { loadSettlement(); timer = setInterval(loadSettlement, 3000); }
+}
+for (const b of document.querySelectorAll("nav button")) b.onclick = () => show(b.dataset.tab);
+$("merchant").onchange = () => show("list");
+
+function luhnComplete(digits) {
+  let sum = 0;
+  for (let i = 0; i < digits.length; i++) {
+    let d = Number(digits[digits.length - 1 - i]);
+    if (i % 2 === 0) { d *= 2; if (d > 9) d -= 9; }
+    sum += d;
+  }
+  return digits + String((10 - sum % 10) % 10);
+}
+// A simulator card: 999999, two outcome digits bank-sim reads, a random serial, the check digit.
+const simulatorPAN = (outcome) =>
+  luhnComplete("999999" + outcome + String(crypto.getRandomValues(new Uint32Array(1))[0] % 1e7).padStart(7, "0"));
+
+// The card goes to vault the way a checkout page would send it; only the token leaves this
+// function. A scripted preset gets a fresh card each time, so its script starts from the first step.
+async function cardToken(choice) {
+  let pan = choice;
+  if (choice === "typed") pan = $("card-typed").value.replace(/\s+/g, "");
+  if (choice.startsWith("sim:")) pan = simulatorPAN(choice.slice("sim:".length));
+  if (choice.startsWith("script:")) {
+    pan = simulatorPAN("00");
+    await api("/api/bank-sim/v1/test/cards/script", { method: "PUT",
+      body: JSON.stringify({ pan, outcomes: choice.slice("script:".length).split(",") }) });
+  }
+  const year = new Date().getFullYear() + 3;
+  const res = await api("/api/vault/v1/cards", { method: "POST", body: JSON.stringify({ pan, exp_month: 12, exp_year: year }) });
+  if (res.status !== 201) throw new Error("vault: " + res.status + " " + JSON.stringify(res.body));
+  return res.body.token;
+}
+
+async function create(key) {
+  // A retry of an unanswered submit keeps its key, so it must keep its token too, or payments
+  // would see a different body under the same key.
+  let token = tokenForKey[key];
+  try { token ??= tokenForKey[key] = await cardToken($("card").value); } catch (e) {
+    $("create-result").classList.remove("hidden");
+    $("create-result").textContent = String(e.message);
+    return;
+  }
+  const body = { amount: { minor: Number($("amount").value), currency: $("currency").value },
+                 card_token: token, description: $("description").value,
+                 customer: { email: $("cust-email").value, ip: $("cust-ip").value, device_id: $("cust-device").value } };
+  lastCreate = { key, body: JSON.stringify(body) };
+  $("replay").disabled = false;
+  const res = await api("/api/payments/v1/payments", { method: "POST", body: lastCreate.body, headers: { "Idempotency-Key": key } });
+  if (inFlight.pay === key) { delete inFlight.pay; delete tokenForKey[key]; }
+  $("create-result").classList.remove("hidden");
+  $("create-result").textContent = res.status + "\n" + JSON.stringify(res.body, null, 2);
+}
+$("pay").onclick = () => create(submitKey("pay"));
+$("replay").onclick = async () => {
+  if (!lastCreate) return;
+  const res = await api("/api/payments/v1/payments", { method: "POST", body: lastCreate.body, headers: { "Idempotency-Key": lastCreate.key } });
+  $("create-result").textContent = res.status + "\n" + JSON.stringify(res.body, null, 2);
+};
+
+async function loadList() {
+  const bank = $("list-bank").value;
+  const res = await api("/api/payments/v1/payments?limit=50" + (bank ? "&bank=" + encodeURIComponent(bank) : ""));
+  if (res.status !== 200) return;
+  $("payments").innerHTML = res.body.payments.map((p) => `
+    <tr class="click" data-id="${esc(p.id)}">
+      <td>${esc(new Date(p.created_at).toLocaleTimeString())}</td>
+      <td class="s-${esc(p.status)}">${esc(p.status)}</td>
+      <td>${esc(fmt(p.amount))}</td><td>${esc(fmt(p.fee))}</td><td>${esc(fmt(p.refunded))}</td>
+      <td>${esc(p.bank || "")}</td><td>${p.risk_score == null ? "" : esc(p.risk_score)}</td><td>${esc(p.three_ds_result || "")}</td>
+      <td class="mono">${esc(p.id)}</td></tr>`).join("");
+  for (const tr of document.querySelectorAll("#payments tr")) tr.onclick = () => { current = tr.dataset.id; show("detail"); loadDetail(current); };
+}
+
+$("list-bank").onchange = loadList;
+
+async function loadDetail(id) {
+  if (!id) return;
+  const res = await api("/api/payments/v1/payments/" + id);
+  if (res.status !== 200) { $("detail").textContent = "Not found"; return; }
+  const p = res.body;
+  $("detail").innerHTML = `
+    <h2 class="s-${esc(p.status)}">${esc(p.status)} · ${esc(fmt(p.amount))}</h2>
+    <p class="mono">${esc(p.id)}</p>
+    <p>Fee ${esc(fmt(p.fee))} · Refunded ${esc(fmt(p.refunded))}${p.decline ? " · Decline " + esc(p.decline.category + "/" + p.decline.code) : ""}</p>
+    <p>Card: ${p.card ? esc(p.card.brand + " ••••" + p.card.last4) : "—"}</p>
+    <p>Customer: ${p.customer ? (p.customer.erased ? "erased" : esc([p.customer.email, p.customer.ip, p.customer.device_id].filter(Boolean).join(" · "))) : "—"}
+      ${p.customer && !p.customer.erased ? `<button id="erase" class="primary" style="background:var(--bad)">Erase this customer</button>` : ""}</p>
+    <pre id="erase-result" class="hidden"></pre>
+    <p>3DS: ${p.three_ds ? esc(p.three_ds.reason + " · " + (p.three_ds.result || "waiting for the customer")) : "—"}</p>
+    <p>Risk: ${p.risk ? esc(p.risk.decision + " · score " + (p.risk.score || 0) + (p.risk.hits ? " (" + p.risk.hits.map(h => h.rule + " v" + (h.version || "?")).join(", ") + ")" : "") + (p.risk.ruleset_version ? " · ruleset " + p.risk.ruleset_version : "") + (p.risk.unavailable ? " — antifraud did not answer, merchant policy applied" : "")) : "—"}</p>
+    <table><tr><th>Attempt</th><th>Bank</th><th>Status</th><th>Decline</th><th>Inquiries</th></tr>${p.attempts.map((a) =>
+      `<tr><td class="mono">${esc(a.id)}</td><td>${esc(a.bank)}</td><td class="s-${a.status === "approved" ? "captured" : a.status === "declined" || a.status === "reversed" ? "declined" : "pending"}">${esc(a.status)}</td>
+      <td>${a.decline ? esc(a.decline.category + "/" + a.decline.code) : ""}</td><td>${esc(a.inquiries)}</td></tr>`).join("")}</table>
+    ${p.refunds.length ? "<table><tr><th>Refund</th><th>Status</th><th>Amount</th></tr>" + p.refunds.map((r) =>
+      `<tr><td class="mono">${esc(r.id)}</td><td class="s-${esc(r.status)}">${esc(r.status)}</td><td>${esc(fmt(r.amount))}</td></tr>`).join("") + "</table>" : ""}
+    ${p.disputes ? "<table><tr><th>Dispute</th><th>Status</th><th>Amount</th></tr>" + p.disputes.map((d) =>
+      `<tr><td class="mono">${esc(d.id)}</td><td class="s-${d.status === "won" ? "captured" : d.status === "lost" ? "declined" : "pending"}">${esc(d.status)}</td><td>${esc(fmt(d.amount))}</td></tr>`).join("") + "</table>" : ""}`;
+  if ($("erase")) $("erase").onclick = async () => {
+    const res = await api("/api/payments/v1/customers/erasures", { method: "POST", body: JSON.stringify({ payment_id: id }) });
+    $("erase-result").classList.remove("hidden");
+    $("erase-result").textContent = res.status + "\n" + JSON.stringify(res.body, null, 2) +
+      "\nEvery payment of this customer now shows it as erased; antifraud reports back through customer.erasure_applied.";
+    setTimeout(() => loadDetail(id), 1500);
+  };
+  $("threeds").classList.toggle("hidden", !p.next_action);
+  currentChallenge = p.next_action ? p.next_action.challenge_id : null;
+  $("timeline").innerHTML = p.timeline.map((e) => `
+    <li><strong>${esc(e.version)}. ${esc(e.type)}</strong> <span class="muted">${esc(new Date(e.recorded_at).toLocaleTimeString())}</span>
+    <pre>${esc(JSON.stringify(e.data, null, 2))}</pre></li>`).join("");
+}
+
+let currentChallenge = null;
+async function answerChallenge(right) {
+  if (!currentChallenge) return;
+  let otp = "000000x";
+  if (right) otp = (await api(`/api/bank-sim/v1/test/acs/challenges/${currentChallenge}/otp`)).body.otp;
+  const res = await api(`/api/bank-sim/acs/v1/challenges/${currentChallenge}/answer`, { method: "POST", body: JSON.stringify({ otp }) });
+  $("3ds-result").classList.remove("hidden");
+  $("3ds-result").textContent = res.status + "\n" + JSON.stringify(res.body, null, 2);
+}
+$("3ds-pass").onclick = () => answerChallenge(true);
+$("3ds-fail").onclick = () => answerChallenge(false);
+$("3ds-confirm").onclick = async () => {
+  if (!current) return;
+  const res = await api(`/api/payments/v1/payments/${current}/confirm`, { method: "POST" });
+  $("3ds-result").classList.remove("hidden");
+  $("3ds-result").textContent = res.status + "\n" + JSON.stringify(res.body, null, 2);
+  loadDetail(current);
+};
+
+$("refund").onclick = async () => {
+  if (!current) return;
+  const body = { reason: $("refund-reason").value };
+  const minor = $("refund-amount").value;
+  if (minor) {
+    const p = await api("/api/payments/v1/payments/" + current);
+    body.amount = { minor: Number(minor), currency: p.body.amount.currency };
+  }
+  const key = submitKey("refund");
+  const res = await api(`/api/payments/v1/payments/${current}/refunds`, { method: "POST", body: JSON.stringify(body), headers: { "Idempotency-Key": key } });
+  if (inFlight.refund === key) delete inFlight.refund;
+  $("refund-result").classList.remove("hidden");
+  $("refund-result").textContent = res.status + "\n" + JSON.stringify(res.body, null, 2);
+  loadDetail(current);
+};
+
+$("chargeback").onclick = async () => {
+  if (!current) return;
+  const p = await api("/api/payments/v1/payments/" + current);
+  const approved = p.status === 200 && p.body.attempts.find((a) => a.status === "approved");
+  $("chargeback-result").classList.remove("hidden");
+  if (!approved) { $("chargeback-result").textContent = "Only a captured payment can be charged back."; return; }
+  const res = await api("/api/bank-sim/v1/test/chargebacks", { method: "POST", body: JSON.stringify({
+    bank: approved.bank, attempt_id: approved.id, reason: $("cb-reason").value,
+    outcome_if_contested: $("cb-outcome").value, respond_within: $("cb-within").value }) });
+  $("chargeback-result").textContent = res.status + "\n" + JSON.stringify(res.body, null, 2) +
+    (res.status === 201 ? "\nThe dispute appears on the Disputes tab within a few seconds." : "");
+};
+
+let currentDispute = null;
+let currentDisputeMerchant = "";
+const disputeClass = (s) => s === "won" || s === "withdrawn" ? "captured" : s === "lost" || s === "unmatched" ? "declined" : "pending";
+// An empty X-Merchant-Id asks disputes for its ops view of every merchant.
+const disputesScope = () => $("disputes-all").checked ? { headers: { "X-Merchant-Id": "" } } : {};
+
+async function loadDisputes() {
+  const res = await api("/api/disputes/v1/disputes?limit=50", disputesScope());
+  if (res.status !== 200) return;
+  $("disputes").innerHTML = res.body.disputes.map((d) => `
+    <tr class="click" data-id="${esc(d.id)}">
+      <td>${esc(time(d.created_at))}</td><td>${esc(d.merchant_id || "—")}</td>
+      <td class="s-${disputeClass(d.status)}">${esc(d.status)}${d.resolution ? " · " + esc(d.resolution) : ""}</td>
+      <td>${esc(d.funds)}</td><td>${esc(fmt(d.amount))}</td><td>${esc(d.reason)}${d.fraud ? " (fraud)" : ""}</td>
+      <td>${esc(time(d.respond_by))}</td><td class="mono">${esc(d.payment_id)}</td></tr>`).join("")
+    || `<tr><td colspan="8" class="muted">No disputes${$("disputes-all").checked ? "" : " for this merchant"}</td></tr>`;
+  for (const tr of document.querySelectorAll("#disputes tr.click")) tr.onclick = () => { currentDispute = tr.dataset.id; loadDispute(); };
+  if (currentDispute) loadDispute();
+}
+
+async function loadDispute() {
+  const res = await api("/api/disputes/v1/disputes/" + currentDispute, disputesScope());
+  if (res.status !== 200) return;
+  const d = res.body;
+  currentDisputeMerchant = d.merchant_id;
+  $("dispute-card").classList.remove("hidden");
+  $("dispute-detail").innerHTML = `<h2 class="s-${disputeClass(d.status)}">${esc(d.status)}${d.resolution ? " · " + esc(d.resolution) : ""} · ${esc(fmt(d.amount))}</h2>
+    <p class="mono">${esc(d.id)} · ${esc(d.bank)} case ${esc(d.case_id)}</p>
+    <p>Funds ${esc(d.funds)} · fee if lost ${esc(fmt(d.fee))} · respond by ${esc(new Date(d.respond_by).toLocaleString())}</p>
+    ${d.response ? `<p>Response: ${esc(d.response.action)} by ${esc(d.response.by)}${d.response.evidence ? " — " + esc(d.response.evidence.text) : ""}</p>` : ""}`;
+  $("dispute-steps").innerHTML = d.steps.map((s) => `
+    <tr><td>${esc(s.step)}</td><td class="s-${s.status === "done" ? "captured" : "pending"}">${esc(s.status)}</td><td>${esc(s.attempts)}</td>
+    <td>${esc(time(s.created_at))}</td><td>${esc(time(s.done_at))}</td><td class="muted">${esc(s.last_error || "")}</td></tr>`).join("");
+  $("dispute-evidence-json").textContent = d.evidence ? JSON.stringify(d.evidence, null, 2) : "not collected yet";
+}
+
+async function respondDispute(action) {
+  if (!currentDispute) return;
+  const body = { action };
+  if (action === "contest") body.evidence = { text: $("dispute-evidence").value };
+  // Answered as the dispute's own merchant, so it works from the ops view too.
+  const res = await api(`/api/disputes/v1/disputes/${currentDispute}/respond`,
+    { method: "POST", body: JSON.stringify(body), headers: { "X-Merchant-Id": currentDisputeMerchant } });
+  $("dispute-result").classList.remove("hidden");
+  $("dispute-result").textContent = res.status + (res.status === 200 ? " " + res.body.status : "\n" + JSON.stringify(res.body, null, 2));
+  loadDispute();
+}
+$("disputes-all").onchange = () => { currentDispute = null; $("dispute-card").classList.add("hidden"); loadDisputes(); };
+$("dispute-contest").onclick = () => respondDispute("contest");
+$("dispute-accept").onclick = () => respondDispute("accept");
+
+async function loadFraud() {
+  const sc = await api("/api/trafficgen/v1/scenarios");
+  if (sc.status === 200 && !document.activeElement?.closest("#scenarios")) {
+    $("scenarios").innerHTML = sc.body.scenarios.map((x) => `
+      <tr><td>${esc(x.name)}</td><td>${esc(x.label)}</td>
+      <td><input type="number" min="0" max="500" step="0.5" value="${esc(x.rate)}" data-scenario="${esc(x.name)}" style="width:6em"></td>
+      <td><button data-set="${esc(x.name)}">Set</button></td></tr>`).join("");
+    for (const btn of document.querySelectorAll("#scenarios button")) btn.onclick = async () => {
+      const rate = Number(document.querySelector(`#scenarios input[data-scenario="${btn.dataset.set}"]`).value);
+      await api(`/api/trafficgen/v1/scenarios/${btn.dataset.set}`, { method: "PUT", body: JSON.stringify({ rate }) });
+      btn.blur(); loadFraud();
+    };
+  }
+  const bl = await api("/api/antifraud/v1/blocklist");
+  if (bl.status === 200) {
+    $("blocklist").innerHTML = bl.body.entries.map((e) => `
+      <tr><td>${esc(e.kind)}</td><td class="mono">${esc(e.value)}</td><td>${esc(e.reason)}</td>
+      <td><button data-kind="${esc(e.kind)}" data-value="${esc(e.value)}">Remove</button></td></tr>`).join("");
+    for (const btn of document.querySelectorAll("#blocklist button")) btn.onclick = async () => {
+      await api(`/api/antifraud/v1/blocklist/${encodeURIComponent(btn.dataset.kind)}/${encodeURIComponent(btn.dataset.value)}`, { method: "DELETE" });
+      loadFraud();
+    };
+  }
+  const d = await api("/api/antifraud/v1/decisions?limit=50");
+  if (d.status === 200) {
+    $("decisions").innerHTML = d.body.decisions.map((x) => `
+      <tr><td>${esc(new Date(x.created_at).toLocaleTimeString())}</td>
+      <td class="s-${x.decision === "approve" ? "captured" : x.decision === "challenge" ? "pending" : "declined"}">${esc(x.decision)}</td>
+      <td>${esc(x.score)}</td><td>${esc(x.shadow_decision || "")}</td>
+      <td>${esc(x.rules.join(", "))}</td><td class="mono" title="${esc(x.card_token)}">${esc(x.card_fingerprint || x.card_token)}</td><td class="mono">${esc(x.device_id || "")}</td>
+      <td class="mono">${esc(x.ip || "")}</td><td>${esc(x.device_cards)} / ${esc(x.ip_cards)}</td>
+      <td>${esc((x.latency_us / 1000).toFixed(1))} ms</td><td class="mono">${esc(x.payment_id)}</td></tr>`).join("");
+  }
+}
+$("bl-add").onclick = async () => {
+  const body = { kind: $("bl-kind").value, value: $("bl-value").value, reason: $("bl-reason").value };
+  await api("/api/antifraud/v1/blocklist", { method: "POST", body: JSON.stringify(body) });
+  loadFraud();
+};
+
+async function loadRules() {
+  const res = await api("/api/antifraud/v1/rules");
+  if (res.status !== 200) return;
+  $("min-shadow").textContent = res.body.min_shadow_checks;
+  $("rules").innerHTML = res.body.rules.map((r) => `
+    <tr><td>${esc(r.rule_id)}</td><td>${esc(r.version)}</td>
+    <td class="s-${r.mode === "active" ? "captured" : r.mode === "shadow" ? "pending" : "declined"}">${esc(r.mode)}</td>
+    <td>${esc(r.kind)}</td><td class="mono">${esc(JSON.stringify(r.params))}</td>
+    <td>${esc(r.action)}${r.action === "score" ? " " + esc(r.weight) : ""}</td><td>${esc(r.applies_to)}</td>
+    <td>${esc(r.checks_seen)}</td><td>${esc(r.hits)}</td>
+    <td>${r.mode === "shadow" ? `<button data-act="activate" data-id="${esc(r.rule_id)}" data-v="${esc(r.version)}">Activate</button>` : ""}
+        ${r.mode !== "retired" ? `<button data-act="retire" data-id="${esc(r.rule_id)}" data-v="${esc(r.version)}">Retire</button>` : ""}</td></tr>`).join("");
+  for (const btn of document.querySelectorAll("#rules button")) btn.onclick = async () => {
+    const out = await api(`/api/antifraud/v1/rules/${encodeURIComponent(btn.dataset.id)}/versions/${btn.dataset.v}/${btn.dataset.act}`, { method: "POST" });
+    $("rule-result").classList.remove("hidden");
+    $("rule-result").textContent = out.status + "\n" + JSON.stringify(out.body, null, 2);
+    loadRules();
+  };
+}
+$("rule-create").onclick = async () => {
+  let params;
+  try { params = JSON.parse($("rule-params").value); } catch (e) {
+    $("rule-result").classList.remove("hidden"); $("rule-result").textContent = "params: " + e.message; return;
+  }
+  const body = { rule_id: $("rule-id").value, kind: $("rule-kind").value, params, action: $("rule-action").value,
+                 weight: Number($("rule-weight").value), applies_to: $("rule-applies").value, note: $("rule-note").value };
+  const out = await api("/api/antifraud/v1/rules", { method: "POST", body: JSON.stringify(body) });
+  $("rule-result").classList.remove("hidden");
+  $("rule-result").textContent = out.status + "\n" + JSON.stringify(out.body, null, 2);
+  loadRules();
+};
+async function loadScoring() {
+  const res = await api("/api/antifraud/v1/scoring");
+  if (res.status !== 200) return;
+  $("sc-challenge").value = res.body.challenge_at;
+  $("sc-decline").value = res.body.decline_at;
+}
+$("sc-save").onclick = async () => {
+  const out = await api("/api/antifraud/v1/scoring", { method: "PUT",
+    body: JSON.stringify({ challenge_at: Number($("sc-challenge").value), decline_at: Number($("sc-decline").value) }) });
+  $("rule-result").classList.remove("hidden");
+  $("rule-result").textContent = out.status + "\n" + JSON.stringify(out.body, null, 2);
+};
+
+async function loadBanks() {
+  const res = await api("/api/bank-sim/v1/test/banks");
+  if (res.status !== 200) return;
+  $("banks").innerHTML = res.body.map((b) => `
+    <tr><td>${esc(b.bank)}</td><td class="s-${b.mode === "normal" ? "captured" : "declined"}">${esc(b.mode)}</td>
+    <td>${["normal", "down", "slow"].map((m) => `<button data-bank="${esc(b.bank)}" data-mode="${m}">${m}</button>`).join(" ")}</td></tr>`).join("");
+  for (const btn of document.querySelectorAll("#banks button")) btn.onclick = async () => {
+    await api(`/api/bank-sim/v1/test/banks/${btn.dataset.bank}/mode`, { method: "PUT", body: JSON.stringify({ mode: btn.dataset.mode }) });
+    loadBanks();
+  };
+}
+
+let currentFile = null;
+const totalsText = (totals) => totals.map((t) => [t.gross, t.fee, t.net].map((m) => fmt({ minor: m, currency: t.currency })).join(" / ")).join("<br>") || "—";
+
+async function loadSettlement() {
+  const [files, disc, payouts] = await Promise.all([
+    api("/api/settlement/v1/files?limit=30"),
+    api(currentFile ? `/api/settlement/v1/files/${encodeURIComponent(currentFile)}/discrepancies` : "/api/settlement/v1/discrepancies?status=open&limit=100"),
+    api("/api/settlement/v1/payouts?limit=30"),
+  ]);
+  if (files.status === 200) {
+    $("settlement-files").innerHTML = files.body.files.map((f) => `
+      <tr class="click" data-id="${esc(f.id)}"><td>${esc(f.bank)}</td><td>${esc(f.period)} · ${esc(time(f.period_start))}</td>
+        <td class="s-${f.status === "rejected" ? "declined" : f.status === "booked" ? "captured" : "pending"}">${esc(f.status)}${f.reject_reason ? " · " + esc(f.reject_reason) : ""}</td>
+        <td>${esc(f.lines)}</td><td>${esc(f.matched)}</td><td>${esc(f.discrepancies)}</td><td>${totalsText(f.totals)}</td>
+        <td class="mono">${esc(f.id.slice(0, 8))}</td></tr>`).join("")
+      || `<tr><td colspan="8" class="muted">No files yet: the first arrives when the current period ends</td></tr>`;
+    for (const tr of document.querySelectorAll("#settlement-files tr.click")) tr.onclick = () => { currentFile = currentFile === tr.dataset.id ? null : tr.dataset.id; loadSettlement(); };
+  }
+  $("discrepancies-title").textContent = currentFile ? `Discrepancies of file ${currentFile.slice(0, 8)} (click the file again for all open)` : "Open discrepancies";
+  if (disc.status === 200) {
+    $("settlement-discrepancies").innerHTML = disc.body.discrepancies.map((d) => `
+      <tr><td>${esc(time(d.created_at))}</td><td>${esc(d.bank)}</td><td class="s-declined">${esc(d.kind)}</td>
+        <td>${esc(d.item_type)} <span class="mono">${esc(d.item_ref)}</span></td>
+        <td>${d.expected_minor == null ? "—" : esc(fmt({ minor: d.expected_minor, currency: d.currency }))}</td>
+        <td>${d.actual_minor == null ? "—" : esc(fmt({ minor: d.actual_minor, currency: d.currency }))}</td>
+        <td>${esc(d.status)}</td><td class="mono">${esc(d.payment_id || "—")}</td></tr>`).join("")
+      || `<tr><td colspan="8" class="muted">None</td></tr>`;
+  }
+  if (payouts.status === 200) {
+    $("payouts").innerHTML = payouts.body.payouts.map((p) => `
+      <tr><td>${esc(time(p.created_at))}</td><td>${esc(fmt({ minor: p.amount_minor, currency: p.currency }))}</td>
+        <td class="s-${p.status === "paid" ? "captured" : p.status === "failed" ? "declined" : "pending"}">${esc(p.status)}</td>
+        <td class="mono">${esc(p.rail_ref || p.failure_code || "—")}</td></tr>`).join("")
+      || `<tr><td colspan="4" class="muted">No payouts for this merchant yet</td></tr>`;
+  }
+}
+$("payout-now").onclick = async () => { await api("/api/settlement/v1/payout-runs", { method: "POST" }); loadSettlement(); };
+$("payout-fail").onchange = () => api(`/api/bank-sim/v1/test/payouts/merchants/${merchant()}`,
+  { method: "PUT", body: JSON.stringify({ fail: $("payout-fail").checked }) });
+
+async function loadBalances() {
+  const res = await api(`/api/ledger/v1/merchants/${merchant()}/balances`);
+  if (res.status !== 200) return;
+  $("balances").innerHTML = res.body.balances.length
+    ? res.body.balances.map((b) => `<tr><td>${esc(b.currency)}</td>${["pending_minor", "available_minor", "reserved_minor", "in_transit_minor"]
+        .map((k) => `<td>${esc(fmt({ minor: b[k], currency: b.currency }))}</td>`).join("")}</tr>`).join("")
+    : `<tr><td colspan="5" class="muted">No postings yet</td></tr>`;
+}
+
+const time = (t) => t ? new Date(t).toLocaleTimeString() : "—";
+let currentSub = null;
+
+$("create-plan").onclick = async () => {
+  const body = { name: $("plan-name").value, interval: $("plan-interval").value, interval_count: Number($("plan-count").value),
+                 amount: { minor: Number($("plan-amount").value), currency: $("plan-currency").value } };
+  await api("/api/billing/v1/plans", { method: "POST", body: JSON.stringify(body), headers: { "Idempotency-Key": crypto.randomUUID() } });
+  loadPlans();
+};
+
+async function loadPlans() {
+  const res = await api("/api/billing/v1/plans");
+  if (res.status !== 200) return;
+  $("sub-plan").innerHTML = res.body.plans.map((p) =>
+    `<option value="${esc(p.id)}">${esc(p.name)} — ${esc(fmt(p.amount))} every ${esc(p.interval_count)} ${esc(p.interval)}</option>`).join("");
+}
+
+$("create-sub").onclick = async () => {
+  const token = await cardToken($("sub-card").value);
+  const body = { plan_id: $("sub-plan").value, customer_ref: $("sub-customer").value, card_token: token };
+  const res = await api("/api/billing/v1/subscriptions", { method: "POST", body: JSON.stringify(body), headers: { "Idempotency-Key": crypto.randomUUID() } });
+  $("sub-result").classList.remove("hidden");
+  $("sub-result").textContent = res.status + "\n" + JSON.stringify(res.body, null, 2);
+  loadSubs();
+};
+
+async function loadSubs() {
+  const res = await api("/api/billing/v1/subscriptions");
+  if (res.status !== 200) return;
+  $("subs").innerHTML = res.body.subscriptions.map((s) => `
+    <tr class="click" data-id="${esc(s.id)}">
+      <td>${esc(time(s.created_at))}</td><td class="s-${esc(s.status)}">${esc(s.status)}</td><td>${esc(s.retry_strategy)}</td>
+      <td>${esc(fmt(s.amount))} / ${esc(s.interval_count)} ${esc(s.interval)}</td><td>${esc(s.paid_periods)}</td>
+      <td>${esc(time(s.next_renewal_at))}</td><td class="mono">${esc(s.id)}</td></tr>`).join("");
+  for (const tr of document.querySelectorAll("#subs tr")) tr.onclick = () => { currentSub = tr.dataset.id; loadSub(); };
+  if (currentSub) loadSub();
+}
+
+async function loadRetryReport() {
+  const res = await api("/api/billing/v1/retry-report?customer_prefix=" + encodeURIComponent($("retry-prefix").value));
+  if (res.status !== 200) return;
+  const pct = (x) => (100 * x).toFixed(1) + " %";
+  $("retry-report").innerHTML = res.body.groups.map((g) => `
+    <tr><td>${esc(g.strategy)}</td><td>${esc(g.currency)}</td>
+    <td>${esc(g.failed_periods)} (${esc(g.failed_amount_minor)})</td><td>${esc(g.recovered_periods)} (${esc(g.recovered_amount_minor)})</td>
+    <td>${esc(pct(g.recovery_rate))}</td><td>${esc(g.retries)}</td>
+    <td>${g.retries_per_recovery == null ? "—" : esc(g.retries_per_recovery.toFixed(2))}</td>
+    <td>${g.median_seconds_to_recover == null ? "—" : esc(g.median_seconds_to_recover.toFixed(1) + " s")}</td>
+    <td>${esc(g.open_periods)}</td></tr>`).join("");
+}
+$("retry-refresh").onclick = loadRetryReport;
+
+async function loadSub() {
+  const res = await api("/api/billing/v1/subscriptions/" + currentSub);
+  if (res.status !== 200) return;
+  const s = res.body;
+  $("sub-detail-card").classList.remove("hidden");
+  $("sub-detail").innerHTML = `<h2 class="s-${esc(s.status)}">${esc(s.status)}${s.end_reason ? " · " + esc(s.end_reason) : ""}</h2>
+    <p class="mono">${esc(s.id)}</p>
+    <p>Period ${esc(s.current_period.number)}: ${esc(time(s.current_period.start))} – ${esc(time(s.current_period.end))} · next renewal ${esc(time(s.next_renewal_at))}</p>`;
+  $("renewals").innerHTML = (s.renewals || []).map((r) => `
+    <tr><td>${esc(r.period)}</td><td>${esc(r.attempt)}</td><td class="s-${r.status === "captured" ? "captured" : r.status === "declined" ? "declined" : "pending"}">${esc(r.status)}</td>
+    <td>${r.decline_code ? esc(r.decline_category + "/" + r.decline_code) : ""}</td>
+    <td class="mono">${r.payment_id ? esc(r.payment_id) : ""}</td></tr>`).join("");
+}
+
+$("cancel-sub").onclick = async () => {
+  if (!currentSub) return;
+  await api(`/api/billing/v1/subscriptions/${currentSub}/cancel`, { method: "POST" });
+  loadSubs();
+};
+
+$("connect-sim").onclick = async () => {
+  const res = await api("/api/webhooks/v1/webhook-endpoints", { method: "POST",
+    body: JSON.stringify({ url: "http://merchant-sim:8080/webhooks/" + merchant() }) });
+  if (res.status !== 201) { $("endpoints").textContent = JSON.stringify(res.body); return; }
+  await api(`/api/merchant-sim/v1/endpoints/${merchant()}/secret`, { method: "PUT", body: JSON.stringify({ secret: res.body.secret }) });
+  loadWebhooks();
+};
+
+$("set-failures").onclick = () => api("/api/merchant-sim/v1/test/failures", { method: "POST", body: JSON.stringify({ next: Number($("fail-next").value) }) });
+
+async function loadWebhooks() {
+  const [eps, ds, rec] = await Promise.all([
+    api("/api/webhooks/v1/webhook-endpoints"), api("/api/webhooks/v1/webhook-deliveries?limit=50"),
+    api("/api/merchant-sim/v1/received?endpoint=" + merchant())]);
+  if (eps.status === 200) $("endpoints").textContent = eps.body.endpoints.length ? eps.body.endpoints.map((e) => e.url).join(", ") : "no endpoint yet";
+  if (ds.status === 200) $("deliveries").innerHTML = ds.body.deliveries.map((d) => `
+    <tr><td>${esc(time(d.created_at))}</td><td>${esc(d.event_type)}</td>
+    <td class="s-${d.status === "delivered" ? "captured" : d.status === "failed" ? "failed" : "pending"}">${esc(d.status)}</td>
+    <td>${d.attempts.map((a) => esc(a.http_status ?? "err")).join(" → ")}</td></tr>`).join("");
+  if (rec.status === 200) $("received").innerHTML = rec.body.received.slice().reverse().map((r) => `
+    <tr><td>${esc(time(r.at))}</td><td>${esc(r.type)}</td>
+    <td class="${r.signature_valid ? "s-captured" : "s-declined"}">${r.signature_valid ? "valid" : esc(r.signature_error)}</td>
+    <td>${esc(r.answered_status)}</td></tr>`).join("");
+}
+</script>
+</body>
+</html>

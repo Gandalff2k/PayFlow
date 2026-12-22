@@ -1,0 +1,20 @@
+# K8S_PROFILE=ci: the platform chart on a GitHub runner (2 vCPUs for a private repository). One
+# Postgres instance (the replica serves only the failover experiment), small requests, no
+# PodMonitors or dashboard (no Prometheus there).
+postgres:
+  instances: 1
+  resources:
+    requests: {cpu: 100m, memory: 512Mi}
+kafka:
+  resources:
+    requests: {cpu: 100m, memory: 512Mi}
+pooler:
+  resources:
+    requests: {cpu: 25m}
+redis:
+  resources:
+    requests: {cpu: 25m}
+monitoring:
+  enabled: false
+jaeger:
+  enabled: false

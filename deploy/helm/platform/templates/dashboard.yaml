@@ -1,0 +1,10 @@
+{{- if .Values.monitoring.enabled }}
+# Compose's Grafana mounts the same file; on the cluster Grafana's sidecar loads labelled ConfigMaps.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: payflow-dashboard
+  labels: {grafana_dashboard: "1"}
+data:
+  payflow-overview.json: {{ .Files.Get "dashboards/payflow-overview.json" | quote }}
+{{- end }}

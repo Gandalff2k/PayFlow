@@ -1,0 +1,16 @@
+# make k8s-up creates this cluster. Ingress on http://<host>.localhost:18000.
+apiVersion: k3d.io/v1alpha5
+kind: Simple
+metadata:
+  name: payflow
+servers: 1
+agents: 0
+image: rancher/k3s:v1.36.7-k3s1
+ports:
+  - port: 18000:80
+    nodeFilters: [loadbalancer]
+registries:
+  create:
+    name: payflow-registry
+    host: 127.0.0.1
+    hostPort: "15000"

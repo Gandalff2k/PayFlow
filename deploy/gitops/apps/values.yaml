@@ -1,0 +1,16 @@
+# laptop: k3d with monitoring and Jaeger. ci: the small profile (deploy/k8s/ci-*.yaml).
+profile: laptop
+
+# Where the Applications read our charts and Secrets from.
+repoURL: https://github.com/Gandalff2k/PayFlow.git
+# deploy: main plus the image tag, written by CI (scripts/gitops-deploy.sh).
+revision: deploy
+
+# Helm chart versions; make k8s-up and make gitops-up read them from here.
+versions:
+  argocd: 10.20.12 # Argo CD 3.6.6
+  sealed-secrets: 2.22.0 # controller 0.41.2
+  cnpg: 0.29.2 # CloudNativePG 1.30.2
+  strimzi: 1.3.1
+  keda: 2.21.1
+  monitoring: 94.4.2 # kube-prometheus-stack

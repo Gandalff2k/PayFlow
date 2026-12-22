@@ -1,0 +1,45 @@
+{{- if not (has .Values.profile (list "laptop" "ci")) }}
+{{- fail (printf "profile is laptop or ci, not %q" .Values.profile) }}
+{{- end }}
+{{ include "apps.head" (dict "name" "secrets" "wave" 2) }}
+spec:
+  project: default
+  destination: {server: https://kubernetes.default.svc, namespace: payflow}
+  source:
+    repoURL: {{ .Values.repoURL }}
+    targetRevision: {{ .Values.revision }}
+    path: deploy/gitops/secrets
+  {{- include "apps.syncPolicy" (dict "prune" true) | nindent 2 }}
+---
+{{ include "apps.head" (dict "name" "platform" "wave" 3) }}
+spec:
+  project: default
+  destination: {server: https://kubernetes.default.svc, namespace: payflow-platform}
+  source:
+    repoURL: {{ .Values.repoURL }}
+    targetRevision: {{ .Values.revision }}
+    path: deploy/helm/platform
+    helm:
+      {{- if eq .Values.profile "ci" }}
+      valueFiles: [../../k8s/ci-platform.yaml]
+      {{- end }}
+      releaseName: platform
+  # No prune: a manifest dropped from git by mistake must not take the database with it.
+  {{- include "apps.syncPolicy" (dict "prune" false) | nindent 2 }}
+---
+{{ include "apps.head" (dict "name" "payflow" "wave" 4) }}
+spec:
+  project: default
+  destination: {server: https://kubernetes.default.svc, namespace: payflow}
+  source:
+    repoURL: {{ .Values.repoURL }}
+    targetRevision: {{ .Values.revision }}
+    path: deploy/helm/payflow
+    helm:
+      releaseName: payflow
+      valueFiles:
+        {{- if eq .Values.profile "ci" }}
+        - ../../k8s/ci-payflow.yaml
+        {{- end }}
+        - ../../gitops/image.yaml
+  {{- include "apps.syncPolicy" (dict "prune" true) | nindent 2 }}

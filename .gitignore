@@ -1,0 +1,11 @@
+# Go
+/bin/
+/console
+*.test
+*.out
+coverage.*
+
+# Env
+.env
+.env.*
+!.env.example

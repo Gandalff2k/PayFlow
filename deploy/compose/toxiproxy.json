@@ -1,0 +1,5 @@
+[
+  {"name": "bank_a", "listen": "0.0.0.0:20001", "upstream": "bank-sim:8080", "enabled": true},
+  {"name": "bank_b", "listen": "0.0.0.0:20002", "upstream": "bank-sim:8080", "enabled": true},
+  {"name": "bank_c", "listen": "0.0.0.0:20003", "upstream": "bank-sim:8080", "enabled": true}
+]
