@@ -1,7 +1,7 @@
 COMPOSE := docker compose -f deploy/compose/compose.yaml
 
 .PHONY: build lint test test-integration test-integration-pgbouncer gitops-seal gitops-up up down clean logs smoke proto demo demo-stop fraud-report invariants load chaos chaos-up \
-	k8s-tools k8s-up k8s-down k8s-lint tf-lint k8s-smoke k8s-experiment k8s-load
+	k8s-tools k8s-up k8s-down k8s-lint tf-lint ansible-lint vm-up vm-tunnel vm-down k8s-smoke k8s-experiment k8s-load
 
 build:
 	go build ./...
@@ -123,3 +123,17 @@ tf-lint:
 		terraform -chdir=$$root validate; \
 		tflint --chdir=$$root; \
 	done
+
+ansible-lint:
+	./scripts/ansible-tools.sh
+	cd deploy/ansible && PATH="$$PWD/.venv/bin:$$PATH" ansible-lint --offline --strict
+
+# A local VM from nothing to a green smoke; needs libvirt and port 18000 free (stop k3d first).
+vm-up:
+	./scripts/vm-up.sh
+
+vm-tunnel:
+	./scripts/vm-tunnel.sh
+
+vm-down:
+	./scripts/vm-down.sh

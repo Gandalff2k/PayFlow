@@ -23,6 +23,7 @@ jobs:
       - run: ./scripts/k8s-tools.sh && echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - run: make k8s-lint
       - run: make tf-lint
+      - run: make ansible-lint
 
   test:
     runs-on: ubuntu-latest

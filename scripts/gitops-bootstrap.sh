@@ -20,43 +20,10 @@ helm upgrade --install argocd argo-cd --repo https://argoproj.github.io/argo-hel
   -n argocd --create-namespace -f deploy/gitops/argocd.yaml --wait --timeout 5m >/dev/null
 
 step "root Application: ${profile}, ${revision}"
-kubectl apply -f - >/dev/null <<YAML
-apiVersion: argoproj.io/v1alpha1
-kind: Application
-metadata: {name: root, namespace: argocd}
-spec:
-  project: default
-  destination: {server: https://kubernetes.default.svc, namespace: argocd}
-  source:
-    repoURL: ${repo}
-    targetRevision: ${revision}
-    path: deploy/gitops/apps
-    helm:
-      valuesObject: {profile: ${profile}, revision: ${revision}}
-  syncPolicy:
-    automated: {prune: true, selfHeal: true}
-    retry:
-      limit: 10
-      backoff: {duration: 10s, factor: 2, maxDuration: 2m}
-YAML
+REPO=$repo REVISION=$revision PROFILE=$profile envsubst '$REPO $REVISION $PROFILE' <deploy/gitops/root.yaml |
+  kubectl apply -f - >/dev/null
 
-# The root alone is not enough: it turns Healthy the moment it has created the last wave's
-# Application, before that one reports anything. Once the root is Synced, every Application exists.
-apps() { kubectl -n argocd get applications --no-headers -o custom-columns=N:.metadata.name,S:.status.sync.status,H:.status.health.status; }
-settled() { awk '$1 == "root" { root = 1 } $2 != "Synced" || $3 != "Healthy" { bad = 1 } END { exit !(root && !bad) }' <<<"$1"; }
-deadline=$((SECONDS + ${TIMEOUT:-1200}))
-seen=
-while now=$(apps); ! settled "$now"; do
-  line=$(awk '{ printf "%s=%s/%s ", $1, $2, $3 }' <<<"$now")
-  [[ $line == "$seen" ]] || printf '[%4ds] %s\n' "$SECONDS" "$line"
-  seen=$line
-  if ((SECONDS > deadline)); then
-    echo "Argo CD did not settle in time" >&2
-    kubectl -n argocd get applications >&2
-    exit 1
-  fi
-  sleep 3
-done
+./scripts/gitops-wait.sh
 
 step done
 kubectl -n argocd get applications

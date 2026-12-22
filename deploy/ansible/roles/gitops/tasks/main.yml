@@ -1,0 +1,37 @@
+- name: Read what make gitops-up installs
+  ansible.builtin.set_fact:
+    gitops_apps: "{{ lookup('ansible.builtin.file', gitops_repo ~ '/apps/values.yaml') | from_yaml }}"
+
+# Before Argo CD installs the controller, or that makes a key of its own.
+- name: Sealing key
+  ansible.builtin.command:
+    cmd: k3s kubectl apply -f -
+    stdin: "{{ gitops_sealing_key | to_json }}"
+  no_log: true
+  register: gitops_applied
+  until: gitops_applied is succeeded
+  retries: 12
+  delay: 5
+  changed_when: gitops_applied.stdout_lines | reject('search', ' unchanged$') | list | length > 0
+
+# k3s's own Helm controller installs it, so the node needs no helm.
+- name: Argo CD
+  ansible.builtin.command:
+    cmd: k3s kubectl apply -f -
+    stdin: "{{ gitops_argocd | to_json }}"
+  register: gitops_applied
+  until: gitops_applied is succeeded
+  retries: 12
+  delay: 5
+  changed_when: gitops_applied.stdout_lines | reject('search', ' unchanged$') | list | length > 0
+
+# Retried until Argo CD's chart has brought the Application kind.
+- name: Root Application
+  ansible.builtin.command:
+    cmd: k3s kubectl apply -f -
+    stdin: "{{ gitops_root }}"
+  register: gitops_applied
+  until: gitops_applied is succeeded
+  retries: 60
+  delay: 5
+  changed_when: gitops_applied.stdout_lines | reject('search', ' unchanged$') | list | length > 0

@@ -1,0 +1,10 @@
+- name: SSH by key only
+  ansible.builtin.copy:
+    src: sshd.conf
+    # sshd keeps the first value it reads, and cloud-init's file starts with 50.
+    dest: /etc/ssh/sshd_config.d/00-payflow.conf
+    owner: root
+    group: root
+    mode: "0644"
+    validate: /usr/sbin/sshd -t -f %s
+  notify: Reload sshd

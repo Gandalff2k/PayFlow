@@ -1,0 +1,4 @@
+# The version of deploy/k8s/k3d.yaml. Not older: before 1.36.8 its containerd lets AppArmor on
+# Ubuntu 26.04 block signals inside a container, and Postgres does not start (containerd#14485).
+k3s_version: v1.36.8+k3s1
+k3s_sha256: 6f549a6b19f92a3626de9490ac63ae5286504e42de05aca58de85a7d95ac0ae8

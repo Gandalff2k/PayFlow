@@ -1,0 +1,19 @@
+# The one Application made by hand (scripts/gitops-bootstrap.sh, Ansible's gitops role); it installs
+# the others. Both fill in ${REPO}, ${REVISION} and ${PROFILE}.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata: {name: root, namespace: argocd}
+spec:
+  project: default
+  destination: {server: https://kubernetes.default.svc, namespace: argocd}
+  source:
+    repoURL: ${REPO}
+    targetRevision: ${REVISION}
+    path: deploy/gitops/apps
+    helm:
+      valuesObject: {profile: "${PROFILE}", revision: "${REVISION}"}
+  syncPolicy:
+    automated: {prune: true, selfHeal: true}
+    retry:
+      limit: 10
+      backoff: {duration: 10s, factor: 2, maxDuration: 2m}
