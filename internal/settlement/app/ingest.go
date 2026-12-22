@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -109,16 +110,33 @@ func (s *Service) ingest(ctx context.Context, bank string, period int64) (fileRo
 	}
 	f := fileRow{id: h.FileID, bank: bank, period: period, status: statusIngested}
 
-	tx, err := s.pool.Begin(fctx)
+	conn, err := s.pool.Acquire(fctx)
 	if err != nil {
+		return fileRow{}, fmt.Errorf("acquire ingest: %w", err)
+	}
+	// Closed, not returned to the pool: after a small COPY, PgBouncer (1.26.2, transaction mode)
+	// counts the server connection as busy for as long as this client stays connected. Reused, a
+	// few of them filled its pool and a new replica could not start.
+	drop := sync.OnceFunc(func() {
+		_ = conn.Conn().Close(context.WithoutCancel(ctx))
+		conn.Release()
+	})
+	tx, err := conn.Begin(fctx)
+	if err != nil {
+		drop()
 		return fileRow{}, fmt.Errorf("begin ingest: %w", err)
 	}
-	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	// Ends the transaction and frees the connection before the pool is needed again.
+	abort := func() {
+		_ = tx.Rollback(context.WithoutCancel(ctx))
+		drop()
+	}
+	defer abort()
 	_, err = tx.Exec(fctx, `INSERT INTO files (id, bank, period, period_start, period_end, status) VALUES ($1, $2, $3, $4, $5, $6)`,
 		f.id, bank, period, h.PeriodStart, h.PeriodEnd, statusIngested)
 	if db.IsUniqueViolation(err, "files_bank_period_key") || db.IsUniqueViolation(err, "files_pkey") {
 		// Another replica ingested it while this one downloaded.
-		_ = tx.Rollback(ctx)
+		abort()
 		existing, _, lerr := loadFile(ctx, s.pool, bank, period)
 		return existing, lerr
 	}
@@ -136,7 +154,7 @@ func (s *Service) ingest(ctx context.Context, bank string, period int64) (fileRo
 		return fileRow{}, checkErr
 	}
 	if checkErr != nil {
-		_ = tx.Rollback(ctx)
+		abort()
 		return s.reject(ctx, f, h, checkErr)
 	}
 	raw, err := json.Marshal(totals)

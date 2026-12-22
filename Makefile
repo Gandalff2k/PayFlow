@@ -18,7 +18,7 @@ test-integration:
 # The suites that touch Postgres hardest, through PgBouncer in transaction mode as on the cluster.
 test-integration-pgbouncer:
 	TEST_PGBOUNCER=1 go test -race -tags=integration ./internal/payments/... ./internal/platform/outbox/ \
-		./internal/platform/idempotency/ ./internal/platform/scheduler/
+		./internal/platform/idempotency/ ./internal/platform/scheduler/ ./internal/settlement/...
 
 up:
 	$(COMPOSE) up -d --build --wait

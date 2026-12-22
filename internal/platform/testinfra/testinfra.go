@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/testcontainers/testcontainers-go"
 	tckafka "github.com/testcontainers/testcontainers-go/modules/kafka"
@@ -70,6 +71,7 @@ listen_addr = 0.0.0.0
 listen_port = 6432
 auth_type = plain
 auth_file = /etc/pgbouncer/userlist.txt
+admin_users = payflow
 pool_mode = transaction
 max_client_conn = 1000
 default_pool_size = 20
@@ -83,7 +85,7 @@ func (p *Postgres) startBouncer(ctx context.Context) error {
 	}
 	b, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
-			Image:        "edoburu/pgbouncer:v1.26.1-p0",
+			Image:        "edoburu/pgbouncer:v1.26.2-p0",
 			ExposedPorts: []string{"6432/tcp"},
 			Files: []testcontainers.ContainerFile{
 				{Reader: strings.NewReader(fmt.Sprintf(bouncerIni, ip)), ContainerFilePath: "/etc/pgbouncer/pgbouncer.ini", FileMode: 0o644},
@@ -106,6 +108,39 @@ func (p *Postgres) startBouncer(ctx context.Context) error {
 	}
 	p.bouncerURL.Host = endpoint
 	return nil
+}
+
+// BusyServers is how many server connections PgBouncer holds for a client of pool's database. With
+// no transaction open it should be zero.
+func (p *Postgres) BusyServers(t testing.TB, pool *pgxpool.Pool) int {
+	t.Helper()
+	u := *p.bouncerURL
+	u.Path = "/pgbouncer"
+	cfg, err := pgx.ParseConfig(u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol // the console speaks no other
+	conn, err := pgx.ConnectConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close(context.WithoutCancel(t.Context())) }()
+	rows, err := conn.Query(t.Context(), "SHOW SERVERS")
+	if err != nil {
+		t.Fatal(err)
+	}
+	servers, err := pgx.CollectRows(rows, pgx.RowToMap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	busy := 0
+	for _, s := range servers {
+		if s["database"] == pool.Config().ConnConfig.Database && s["state"] == "active" {
+			busy++
+		}
+	}
+	return busy
 }
 
 func (p *Postgres) Stop() {

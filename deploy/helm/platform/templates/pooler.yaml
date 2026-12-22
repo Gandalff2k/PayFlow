@@ -8,6 +8,7 @@ spec:
   instances: {{ .Values.pooler.instances }}
   type: rw
   pgbouncer:
+    image: {{ .Values.pooler.image }}
     poolMode: transaction
     parameters:
       max_client_conn: {{ .Values.pooler.maxClientConn | quote }}

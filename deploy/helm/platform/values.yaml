@@ -53,6 +53,9 @@ redis:
 # PgBouncer between the services and Postgres.
 pooler:
   enabled: true
+  # Newer than the operator's default (1.26.1) for its security fixes; one is about COPY in
+  # transaction mode, which settlement uses.
+  image: ghcr.io/cloudnative-pg/pgbouncer:1.26.2
   instances: 2
   # Client side, per PgBouncer instance: every pod's pool at every service's maximum replicas
   # must fit, which the services chart checks at render time (connectionBudget there).
