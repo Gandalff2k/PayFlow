@@ -1,0 +1,7 @@
+- name: A k3s node that Argo CD keeps equal to git
+  hosts: payflow
+  become: true
+  roles:
+    - base
+    - k3s
+    - gitops

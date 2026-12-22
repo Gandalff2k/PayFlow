@@ -1,0 +1,42 @@
+gitops_repo: "{{ playbook_dir }}/../gitops"
+
+# The same two objects as scripts/sealing-key.sh load.
+gitops_sealing_key:
+  apiVersion: v1
+  kind: List
+  items:
+    - apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: sealed-secrets
+    - apiVersion: v1
+      kind: Secret
+      type: kubernetes.io/tls
+      metadata:
+        name: sealing-key
+        namespace: sealed-secrets
+        labels:
+          sealedsecrets.bitnami.com/sealed-secrets-key: active
+      data:
+        tls.crt: "{{ lookup('ansible.builtin.file', gitops_key_dir ~ '/sealed-secrets.crt', rstrip=false) | b64encode }}"
+        tls.key: "{{ lookup('ansible.builtin.file', gitops_key_dir ~ '/sealed-secrets.key', rstrip=false) | b64encode }}"
+
+gitops_argocd:
+  apiVersion: helm.cattle.io/v1
+  kind: HelmChart
+  metadata:
+    name: argocd
+    namespace: kube-system
+  spec:
+    repo: https://argoproj.github.io/argo-helm
+    chart: argo-cd
+    version: "{{ gitops_apps.versions.argocd }}"
+    targetNamespace: argocd
+    createNamespace: true
+    valuesContent: "{{ lookup('ansible.builtin.file', gitops_repo ~ '/argocd.yaml') }}"
+
+gitops_root: >-
+  {{ lookup('ansible.builtin.file', gitops_repo ~ '/root.yaml')
+     | replace('${REPO}', gitops_apps.repoURL)
+     | replace('${REVISION}', gitops_revision)
+     | replace('${PROFILE}', gitops_profile) }}

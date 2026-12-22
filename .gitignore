@@ -10,9 +10,10 @@ coverage.*
 .env.*
 !.env.example
 
-# Terraform and Ansible: state, inputs and the inventory made from Terraform's outputs
+# Terraform and Ansible: state, inputs, the venv and the address made from Terraform's outputs
 .terraform/
 *.tfstate
 *.tfstate.*
 *.tfvars
-/deploy/ansible/inventory.ini
+/deploy/ansible/.venv/
+/deploy/ansible/ssh_config

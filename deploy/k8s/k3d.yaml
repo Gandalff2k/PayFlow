@@ -5,7 +5,7 @@ metadata:
   name: payflow
 servers: 1
 agents: 0
-image: rancher/k3s:v1.36.7-k3s1
+image: rancher/k3s:v1.36.8-k3s1
 ports:
   - port: 18000:80
     nodeFilters: [loadbalancer]

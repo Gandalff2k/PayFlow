@@ -1,0 +1,35 @@
+- name: Binary
+  ansible.builtin.get_url:
+    url: https://github.com/k3s-io/k3s/releases/download/{{ k3s_version | urlencode }}/k3s
+    dest: /usr/local/bin/k3s
+    checksum: sha256:{{ k3s_sha256 }}
+    owner: root
+    group: root
+    mode: "0755"
+  notify: Restart k3s
+
+- name: Command kubectl
+  ansible.builtin.file:
+    src: k3s
+    dest: /usr/local/bin/kubectl
+    state: link
+
+- name: Service
+  ansible.builtin.copy:
+    src: k3s.service
+    dest: /etc/systemd/system/k3s.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart k3s
+
+# Now, not at the end of the play: a restart there would interrupt Argo CD's installation.
+- name: Restart if changed
+  ansible.builtin.meta: flush_handlers
+
+- name: Running
+  ansible.builtin.systemd_service:
+    name: k3s
+    enabled: true
+    state: started
+    daemon_reload: true
