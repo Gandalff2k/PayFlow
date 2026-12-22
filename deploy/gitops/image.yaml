@@ -1,4 +1,5 @@
-# The images the GitOps cluster runs, over the payflow chart's values.
+# The images the GitOps cluster runs, over the payflow chart's values. On the deploy branch the tag is
+# the deployed commit's, set by scripts/gitops-deploy.sh.
 image:
   registry: ghcr.io/gandalff2k
   namePrefix: payflow-

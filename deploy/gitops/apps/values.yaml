@@ -3,7 +3,8 @@ profile: laptop
 
 # Where the Applications read our charts and Secrets from.
 repoURL: https://github.com/Gandalff2k/PayFlow.git
-revision: main
+# deploy: main plus the image tag, written by CI (scripts/gitops-deploy.sh).
+revision: deploy
 
 # Helm chart versions; make k8s-up and make gitops-up read them from here.
 versions:
