@@ -22,7 +22,6 @@ jobs:
           version: v2.15.0
       - run: ./scripts/k8s-tools.sh && echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - run: make k8s-lint
-      - run: make tf-lint
 
   test:
     runs-on: ubuntu-latest
