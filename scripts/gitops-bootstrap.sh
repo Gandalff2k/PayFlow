@@ -40,14 +40,16 @@ spec:
       backoff: {duration: 10s, factor: 2, maxDuration: 2m}
 YAML
 
-# The root is healthy only once its last wave is, so it stands for all of them.
-state() { kubectl -n argocd get application root -o jsonpath='{.status.sync.status}/{.status.health.status}'; }
+# The root alone is not enough: it turns Healthy the moment it has created the last wave's
+# Application, before that one reports anything. Once the root is Synced, every Application exists.
+apps() { kubectl -n argocd get applications --no-headers -o custom-columns=N:.metadata.name,S:.status.sync.status,H:.status.health.status; }
+settled() { awk '$1 == "root" { root = 1 } $2 != "Synced" || $3 != "Healthy" { bad = 1 } END { exit !(root && !bad) }' <<<"$1"; }
 deadline=$((SECONDS + ${TIMEOUT:-1200}))
 seen=
-until [[ $(state) == Synced/Healthy ]]; do
-  now=$(kubectl -n argocd get applications --no-headers -o custom-columns=N:.metadata.name,S:.status.sync.status,H:.status.health.status | awk '$1 != "root" { printf "%s=%s/%s ", $1, $2, $3 }')
-  [[ $now == "$seen" ]] || printf '[%4ds] %s\n' "$SECONDS" "$now"
-  seen=$now
+while now=$(apps); ! settled "$now"; do
+  line=$(awk '{ printf "%s=%s/%s ", $1, $2, $3 }' <<<"$now")
+  [[ $line == "$seen" ]] || printf '[%4ds] %s\n' "$SECONDS" "$line"
+  seen=$line
   if ((SECONDS > deadline)); then
     echo "Argo CD did not settle in time" >&2
     kubectl -n argocd get applications >&2
