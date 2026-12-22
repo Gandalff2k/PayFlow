@@ -1,6 +1,6 @@
 # K8S_PROFILE=ci: the platform chart on a GitHub runner (2 vCPUs for a private repository). One
 # Postgres instance (the replica serves only the failover experiment), small requests, no
-# PodMonitors (no Prometheus there).
+# PodMonitors or dashboard (no Prometheus there).
 postgres:
   instances: 1
   resources:

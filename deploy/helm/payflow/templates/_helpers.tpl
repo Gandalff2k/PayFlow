@@ -61,6 +61,12 @@ volumeMounts:
 
 {{- define "payflow.podSecurity" -}}
 automountServiceAccountToken: false
+{{- with .root.Values.image.pullSecrets }}
+imagePullSecrets:
+  {{- range . }}
+  - name: {{ . }}
+  {{- end }}
+{{- end }}
 securityContext:
   runAsNonRoot: true
   # distroless's nonroot user, named in the image, so the kubelet cannot check it by name.

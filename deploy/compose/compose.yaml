@@ -283,7 +283,7 @@ services:
       - "13000:3000"
     volumes:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
-      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - ../helm/platform/dashboards:/var/lib/grafana/dashboards:ro
     depends_on:
       - prometheus
 

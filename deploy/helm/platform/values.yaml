@@ -74,6 +74,6 @@ jaeger:
     requests: {cpu: 50m, memory: 128Mi}
     limits: {memory: 1Gi}
 
-# PodMonitors for kube-prometheus-stack; off in CI's profile, which installs no Prometheus.
+# PodMonitors and the Grafana dashboard for kube-prometheus-stack; off in CI's profile, which installs no Prometheus.
 monitoring:
   enabled: true

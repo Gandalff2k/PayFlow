@@ -7,10 +7,6 @@ set -euo pipefail
 
 cluster=payflow
 registry=localhost:15000
-cnpg_chart=0.29.2       # CloudNativePG 1.30.2
-strimzi_chart=1.3.1
-monitoring_chart=94.4.2 # kube-prometheus-stack
-keda_chart=2.21.1
 autoscale=${AUTOSCALE:-1}
 profile=${K8S_PROFILE:-laptop}
 platform_values=() payflow_values=()
@@ -24,6 +20,16 @@ images=(payments ledger billing webhooks antifraud vault disputes settlement ban
 for tool in k3d helm kubectl docker; do
   command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 2; }
 done
+
+# chart_version NAME: from the file Argo CD's Applications use too.
+chart_version() {
+  awk -v name="$1:" '$1 == name { print $2; found = 1 } END { exit !found }' deploy/gitops/apps/values.yaml ||
+    { echo "no version for $1 in deploy/gitops/apps/values.yaml" >&2; return 1; }
+}
+cnpg_chart=$(chart_version cnpg)
+strimzi_chart=$(chart_version strimzi)
+keda_chart=$(chart_version keda)
+monitoring_chart=$(chart_version monitoring)
 
 step() { printf '\n== %s (%ds)\n' "$1" "$SECONDS"; }
 
@@ -73,13 +79,6 @@ kubectl -n payflow-platform wait kafka/kafka --for=condition=Ready --timeout=5m
 kubectl -n payflow-platform wait kafkatopic --all --for=condition=Ready --timeout=2m >/dev/null
 # A Database can be reconciled before its role exists; the operator retries it.
 kubectl -n payflow-platform wait database --all --for=jsonpath='{.status.applied}'=true --timeout=2m >/dev/null
-
-if [[ $profile == laptop ]]; then
-  # The compose dashboard, one JSON for both; Grafana's sidecar loads labelled ConfigMaps.
-  kubectl -n payflow-platform create configmap payflow-dashboard \
-    --from-file=deploy/compose/grafana/dashboards/payflow-overview.json --dry-run=client -o yaml |
-    kubectl label --local -f - grafana_dashboard=1 -o yaml | kubectl apply -f - >/dev/null
-fi
 
 step "services"
 if [[ $autoscale == 0 ]]; then tags+=(--set autoscaling.enabled=false); fi

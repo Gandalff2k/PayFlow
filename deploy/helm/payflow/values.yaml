@@ -7,6 +7,8 @@ image:
   # unchanged one keeps its pods.
   tags: {}
   pullPolicy: IfNotPresent
+  # Names of kubernetes.io/dockerconfigjson Secrets, for a private registry.
+  pullSecrets: []
 
 platform:
   # Migrations always connect here, to the primary: goose holds a session lock.
