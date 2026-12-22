@@ -222,7 +222,9 @@ type env struct {
 	svcs   []*app.Service
 }
 
-func newEnv(t *testing.T, replicas int) *env {
+func newEnv(t *testing.T, replicas int) *env { return newEnvOn(t, pg, replicas) }
+
+func newEnvOn(t *testing.T, pg *testinfra.Postgres, replicas int) *env {
 	_, pool := pg.NewDatabase(t, migrations.Settlement())
 	e := &env{
 		t: t, pool: pool,
@@ -421,6 +423,51 @@ func TestABrokenDownloadIsRetriedNotRejected(t *testing.T) {
 	}
 	if e.ledger.settled["file-bank_a-31"] != 1 || e.ledger.released[uuid.MustParse(pay)] != 1 {
 		t.Fatalf("settled %v, released %v", e.ledger.settled, e.ledger.released)
+	}
+}
+
+func TestIngestLeavesNoPgBouncerConnectionBusy(t *testing.T) {
+	t.Setenv("TEST_PGBOUNCER", "1")
+	behind, err := testinfra.StartPostgres(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(behind.Stop)
+	e := newEnvOn(t, behind, 1)
+	pay := uuid.NewString()
+	e.ledger.book("bank_a", "payment_captured", pay, 1000)
+	e.bank.files[key("bank_a", 40)] = []line{capture(pay, 1000)}
+	e.bank.files[key("bank_a", 41)] = nil
+	e.bank.files[key("bank_a", 42)] = []line{capture(uuid.NewString(), 1000)}
+	e.bank.broken[key("bank_a", 42)] = true
+	for p := int64(40); p <= 42; p++ {
+		e.process("bank_a", p)
+	}
+	busy := 0
+	for range 20 { // a connection just given back may still show as active
+		if busy = behind.BusyServers(t, e.pool); busy == 0 {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("%d server connections still busy with no transaction open", busy)
+}
+
+// More rejected files at once than the pool has connections: rejecting one takes a connection, so
+// the download's own must be back by then.
+func TestManyRejectedFilesAtOnceDoNotStarveThePool(t *testing.T) {
+	e := newEnv(t, 1)
+	files := int64(e.pool.Config().MaxConns) + 4
+	for p := range files {
+		e.bank.files[key("bank_a", p)] = []line{capture(uuid.NewString(), 1000)}
+		e.bank.broken[key("bank_a", p)] = true
+		if err := e.svcs[0].RequestFile(t.Context(), "bank_a", p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.drain()
+	if n := e.count(`SELECT count(*) FROM files WHERE status = 'rejected'`); int64(n) != files {
+		t.Fatalf("rejected %d of %d files", n, files)
 	}
 }
 
