@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# k3d, helm, kubectl and kubeconform at the versions the cluster scripts were run with, each
+# k3d, helm, kubectl, kubeconform and kubeseal at the versions the cluster scripts were run with, each
 # checked against the sha256 its release publishes. Installs into TOOLS_DIR (default ~/.local/bin)
 # and skips a tool already there at its version. Linux amd64 only: CI and the laptop.
 set -euo pipefail
@@ -47,4 +47,12 @@ if ! have kubeconform "$v" -v; then
   install -m 0755 "$tmp/kubeconform" "$dir/kubeconform"
 fi
 
-echo "k3d helm kubectl kubeconform in $dir"
+v=0.41.2
+if ! have kubeseal "$v" --version; then
+  fetch "https://github.com/bitnami/sealed-secrets/releases/download/v$v/kubeseal-$v-linux-amd64.tar.gz" \
+    666b5db6788ad1dedb56e2d97064e1cc3779aa77bbd6f4b56b62beeb1941ed79 kubeseal.tar.gz
+  tar -xzf "$tmp/kubeseal.tar.gz" -C "$tmp" kubeseal
+  install -m 0755 "$tmp/kubeseal" "$dir/kubeseal"
+fi
+
+echo "k3d helm kubectl kubeconform kubeseal in $dir"

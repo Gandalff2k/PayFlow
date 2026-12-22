@@ -32,6 +32,14 @@ restart_vault() {
   kubectl -n "$ns" wait --for=delete $pods --timeout=2m >/dev/null 2>&1 || true
 }
 
+# The controller would later restore the sealed value over the patched one, and the new key, which
+# the cards are encrypted with by then, exists nowhere else.
+owner=$(kubectl -n "$ns" get secret "$secret" -o jsonpath='{.metadata.ownerReferences[*].kind}')
+if [[ $owner == *SealedSecret* ]]; then
+  echo "${secret} comes from git through a SealedSecret; patching it here would lose the new key" >&2
+  exit 1
+fi
+
 keys=$(get VAULT_KEYS)
 old=$(get VAULT_ACTIVE_KEY)
 new="k$(( $(tr ',' '\n' <<<"$keys" | cut -d: -f1 | tr -dc '0-9\n' | sort -n | tail -1) + 1 ))"

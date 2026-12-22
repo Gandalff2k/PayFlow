@@ -1,6 +1,6 @@
 COMPOSE := docker compose -f deploy/compose/compose.yaml
 
-.PHONY: build lint test test-integration test-integration-pgbouncer up down clean logs smoke proto demo demo-stop fraud-report invariants load chaos chaos-up \
+.PHONY: build lint test test-integration test-integration-pgbouncer gitops-seal up down clean logs smoke proto demo demo-stop fraud-report invariants load chaos chaos-up \
 	k8s-tools k8s-up k8s-down k8s-lint k8s-smoke k8s-experiment k8s-load
 
 build:
@@ -71,7 +71,7 @@ chaos:
 k8s-up:
 	./scripts/k8s-up.sh
 
-# k3d, helm, kubectl, kubeconform at pinned versions, sha256-checked, into ~/.local/bin.
+# k3d, helm, kubectl, kubeconform, kubeseal at pinned versions, sha256-checked, into ~/.local/bin.
 k8s-tools:
 	./scripts/k8s-tools.sh
 
@@ -97,3 +97,8 @@ k8s-experiment:
 # k6 on the cluster, then a table per minute: SCENARIO=ramp (default), steady, soak.
 k8s-load:
 	SCENARIO=$(or $(SCENARIO),ramp) ./scripts/k8s-load.sh
+
+# The Secrets the GitOps cluster runs with, encrypted into deploy/gitops/secrets. Only missing ones
+# are made. Asks for a GitHub token that can read the private images.
+gitops-seal:
+	./scripts/k8s-secrets.sh seal
