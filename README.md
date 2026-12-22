@@ -222,7 +222,7 @@ make down
 ## Run on Kubernetes
 
 The same images run on a local single-node k3d cluster. It needs Docker plus pinned versions of
-k3d, helm, kubectl and kubeconform; `make k8s-tools` installs them into `~/.local/bin` and checks
+k3d, helm, kubectl and a few checkers; `make k8s-tools` installs them into `~/.local/bin` and checks
 each against its release's sha256.
 
 ```bash
@@ -260,17 +260,73 @@ the card master key under traffic (`scripts/k8s-rekey.sh`).
 | Prometheus | http://prometheus.localhost:18000 |
 | Jaeger | http://jaeger.localhost:18000 |
 
+## Deploy
+
+`make k8s-up` installs what is on the laptop. The other path installs what is in git: Argo CD runs in
+the cluster, compares it with the repository and fixes the difference, so nobody runs `helm upgrade`
+and CI needs no access to the cluster.
+
+```bash
+make gitops-up    # an empty k3d cluster, everything on it installed by Argo CD
+make vm-up        # the same on a local VM: Terraform makes it, Ansible installs k3s and Argo CD
+make vm-tunnel    # its ingress on http://console.localhost:18000
+make vm-down      # deletes the VM and its disks
+```
+
+After a green run on `main` CI publishes the images and writes one commit to the `deploy` branch: the
+whole tree of that `main` commit plus the new image tag. Argo CD follows that branch. Charts and tag
+move together, so a rollback is one `git revert` there and `main` gets no bot commits. The schema does
+not go back, cause migrations only go forward, so each one has to work with the previous release too.
+
+One root Application creates the others in waves: operators, then Secrets, then Postgres and Kafka,
+then the services. The order matters because the migrations would otherwise start before the database
+exists, and Argo CD only waits for a child Application if it is given a health check for that kind,
+which it doesn't have by default.
+
+Secrets are in git too, encrypted with Sealed Secrets. The key is made once and kept outside the
+repository instead of letting each cluster make its own, otherwise a new cluster could not read what
+is already in git. That also means `gitops-up` and `vm-up` work only with my key and a token for the
+private images. A fork would point `repoURL` at itself, delete `deploy/gitops/secrets` and run `make
+gitops-seal`; `make k8s-up` needs none of that.
+
+Terraform makes the machine and nothing inside it, Ansible turns it into a k3s node with Argo CD, and
+Argo CD owns everything in the cluster. The VM is Ubuntu on libvirt with 4 vCPU and 8 GB. Only SSH by
+key is used to reach it, and a second `make vm-up` reports `changed=0`.
+
+| Measured on the laptop | Result |
+|---|---|
+| Empty k3d → everything healthy | 298 and 337 s, 248 s with the CI profile |
+| No VM → green smoke | 402 s: Terraform 20, Ansible 52, Argo CD 252, the smoke test 78 |
+| Push to `main` → all 12 services replaced | about 16 min of CI, then 144 and 218 s |
+| `git revert` → previous images running | 132, 150 and 181 s, of which replacing the pods is about 22 s |
+| Image changed or Service deleted by hand | back in 0.2–1.1 s; repeated changes wait longer, since Argo CD backs off |
+
+The two installs download every image on the way, so they are as fast as the registry: on another
+run KEDA alone took over six minutes because its images came slowly. Most of the wait after a push
+is Argo CD polling git every 2–3 minutes, as GitHub can't reach a laptop with a webhook.
+
+Two things only showed up here. One service of twelve rolled out 74 s later than the rest: after a
+small `COPY` PgBouncer keeps the server connection busy until the client disconnects, so settlement
+had taken its whole pool and its new pod couldn't connect. It now closes the connection it used, and a
+test through PgBouncer covers it. And on the VM Postgres crashed in a loop while k3d was fine:
+containerd's AppArmor profile blocked signals between processes of one container on Ubuntu 26.04. k3d
+runs its node unconfined and never hit it; k3s 1.36.8 has the fix.
+
 ## CI
 
-Every pull request and push to `main` runs `.github/workflows/ci.yml`. First lint (golangci-lint and
-`make k8s-lint`), unit tests with `-race`, integration tests on testcontainers, and a proto check
-that the generated code is current and nothing breaks against `main`. Then two jobs in parallel:
+Every pull request and push to `main` runs `.github/workflows/ci.yml`. First lint (golangci-lint,
+the charts, Terraform and Ansible), unit tests with `-race`, integration tests on testcontainers,
+and a proto check that the generated code is current and nothing breaks against `main`. Then two
+jobs in parallel:
 - smoke brings up the compose stack and goes through every flow;
 - e2e creates a fresh k3d cluster in the runner with `K8S_PROFILE=ci make k8s-up`, then runs
   `make k8s-smoke`. The CI profile fits the runner's 2 vCPUs with no monitoring stack or Jaeger, one
   Postgres instance and smaller requests, but keeps the operators, PgBouncer, KEDA, two replicas
   and the migration hooks. A failed run uploads the cluster's state (pods, events, logs) as an
   artifact.
+
+On a push to `main` the images e2e tested are then published as they are, not rebuilt, and the
+`deploy` branch moves to that commit.
 
 ## What a real service would add
 
