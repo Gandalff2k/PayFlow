@@ -9,3 +9,10 @@ coverage.*
 .env
 .env.*
 !.env.example
+
+# Terraform and Ansible: state, inputs and the inventory made from Terraform's outputs
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+/deploy/ansible/inventory.ini
