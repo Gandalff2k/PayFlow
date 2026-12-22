@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# k3d, helm, kubectl, kubeconform and kubeseal at the versions the cluster scripts were run with, each
+# k3d, helm, kubectl, kubeconform, kubeseal, terraform and tflint at the versions they were run with, each
 # checked against the sha256 its release publishes. Installs into TOOLS_DIR (default ~/.local/bin)
 # and skips a tool already there at its version. Linux amd64 only: CI and the laptop.
 set -euo pipefail
@@ -55,4 +55,20 @@ if ! have kubeseal "$v" --version; then
   install -m 0755 "$tmp/kubeseal" "$dir/kubeseal"
 fi
 
-echo "k3d helm kubectl kubeconform kubeseal in $dir"
+v=1.17.3
+if ! have terraform "v$v" version; then
+  fetch "https://releases.hashicorp.com/terraform/$v/terraform_${v}_linux_amd64.zip" \
+    c020da3e2b9e6ab1484119034bfe4233aa2b1669fc10e2455edded020ccd0510 terraform.zip
+  unzip -qo "$tmp/terraform.zip" terraform -d "$tmp"
+  install -m 0755 "$tmp/terraform" "$dir/terraform"
+fi
+
+v=0.66.0
+if ! have tflint "$v" --version; then
+  fetch "https://github.com/terraform-linters/tflint/releases/download/v$v/tflint_linux_amd64.zip" \
+    22be11cadc25cd02401e94c0ccc91aa63467debb8485c2a755d98f4c0a9d1e2e tflint.zip
+  unzip -qo "$tmp/tflint.zip" tflint -d "$tmp"
+  install -m 0755 "$tmp/tflint" "$dir/tflint"
+fi
+
+echo "k3d helm kubectl kubeconform kubeseal terraform tflint in $dir"
