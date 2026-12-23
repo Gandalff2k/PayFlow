@@ -271,6 +271,7 @@ make gitops-up    # an empty k3d cluster, everything on it installed by Argo CD
 make vm-up        # the same on a local VM: Terraform makes it, Ansible installs k3s and Argo CD
 make vm-tunnel    # its ingress on http://console.localhost:18000
 make vm-down      # deletes the VM and its disks
+make cloud-up     # the same on an EC2 server, billed until make cloud-down
 ```
 
 After a green run on `main` CI publishes the images and writes one commit to the `deploy` branch: the
@@ -293,10 +294,16 @@ Terraform makes the machine and nothing inside it, Ansible turns it into a k3s n
 Argo CD owns everything in the cluster. The VM is Ubuntu on libvirt with 4 vCPU and 8 GB. Only SSH by
 key is used to reach it, and a second `make vm-up` reports `changed=0`.
 
-| Measured on the laptop | Result |
+In AWS only the Terraform part is different: one `c6a.xlarge` in its own VPC, with SSH open to my
+address and nothing else. I ran it once, for 15 minutes and about $0.05, then deleted it.
+`make cloud-down` ends by asking AWS if anything with the project's tag is left, so a forgotten disk
+would not go on costing money.
+
+| Measured, on the laptop unless it says AWS | Result |
 |---|---|
 | Empty k3d → everything healthy | 298 and 337 s, 248 s with the CI profile |
 | No VM → green smoke | 402 s: Terraform 20, Ansible 52, Argo CD 252, the smoke test 78 |
+| Nothing in AWS → green smoke | 393 s: Terraform 55 with my `yes`, Ansible 52, Argo CD 203, the smoke test 83 |
 | Push to `main` → all 12 services replaced | about 16 min of CI, then 144 and 218 s |
 | `git revert` → previous images running | 132, 150 and 181 s, of which replacing the pods is about 22 s |
 | Image changed or Service deleted by hand | back in 0.2–1.1 s; repeated changes wait longer, since Argo CD backs off |
