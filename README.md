@@ -271,7 +271,8 @@ make gitops-up    # an empty k3d cluster, everything on it installed by Argo CD
 make vm-up        # the same on a local VM: Terraform makes it, Ansible installs k3s and Argo CD
 make vm-tunnel    # its ingress on http://console.localhost:18000
 make vm-down      # deletes the VM and its disks
-make cloud-up     # the same on an EC2 server, billed until make cloud-down
+make cloud-up     # the same on an EC2 server in AWS, billed until make cloud-down
+make cloud-down   # deletes it and checks that nothing is left
 ```
 
 After a green run on `main` CI publishes the images and writes one commit to the `deploy` branch: the
@@ -291,13 +292,8 @@ private images. A fork would point `repoURL` at itself, delete `deploy/gitops/se
 gitops-seal`; `make k8s-up` needs none of that.
 
 Terraform makes the machine and nothing inside it, Ansible turns it into a k3s node with Argo CD, and
-Argo CD owns everything in the cluster. The VM is Ubuntu on libvirt with 4 vCPU and 8 GB. Only SSH by
+Argo CD owns everything in the cluster. The local VM is Ubuntu on libvirt with 4 vCPU and 8 GB. Only SSH by
 key is used to reach it, and a second `make vm-up` reports `changed=0`.
-
-In AWS only the Terraform part is different: one `c6a.xlarge` in its own VPC, with SSH open to my
-address and nothing else. I ran it once, for 15 minutes and about $0.05, then deleted it.
-`make cloud-down` ends by asking AWS if anything with the project's tag is left, so a forgotten disk
-would not go on costing money.
 
 | Measured, on the laptop unless it says AWS | Result |
 |---|---|
@@ -318,6 +314,48 @@ had taken its whole pool and its new pod couldn't connect. It now closes the con
 test through PgBouncer covers it. And on the VM Postgres crashed in a loop while k3d was fine:
 containerd's AppArmor profile blocked signals between processes of one container on Ubuntu 26.04. k3d
 runs its node unconfined and never hit it; k3s 1.36.8 has the fix.
+
+### On AWS
+
+`make cloud-up` does the same in an AWS account with nothing prepared in it. Terraform creates ten
+resources: a VPC with one public subnet, an internet gateway and a route, a security group, an SSH key
+and one `c6a.xlarge` in Frankfurt with a 40 GB disk. It shows the plan and waits for a `yes`, cause
+from there it costs money. After that nothing is specific to AWS. The local VM and the cloud one share
+the same script, Ansible roles and `deploy` branch, so what I had tested for free is what ran there.
+
+![The EC2 server while PayFlow ran on it](assets/aws-ec2.png)
+
+I ran it once, on 2026-12-23, with the CI profile: one Postgres instance and no monitoring stack, so
+that it fits 8 GB. After 393 s all 12 services, Postgres, Kafka and Argo CD were running on that
+server, and the smoke test had passed: a payment, a refund, a stolen card, a subscription renewal and
+antifraud going down and coming back, then the checks that no payment was taken twice and the ledger
+sums to zero. It used about half of the memory.
+
+![Argo CD on the EC2 server: every application healthy and in sync](assets/argocd-aws.png)
+
+The API trusts the merchant header, so it must not be reachable from the internet. The security group
+lets in SSH from my address only, and the console, Argo CD and the Kubernetes API go through an SSH
+tunnel. From outside, of the six ports I tried only 22 answered. The server has no IAM role, so there
+are no AWS credentials on it to steal, and the metadata service takes only IMDSv2 with one hop, which
+is there to keep pods away from it. The access key Terraform used has rights to EC2 and not to billing
+or users.
+
+The server lived for 14.5 minutes, about $0.05 at list price. Left on by accident it would be around
+$140 a month, so `make cloud-down` doesn't trust `terraform destroy` alone. It asks AWS for servers,
+disks, addresses, keys and networks with the project's tag and fails if there are any.
+
+Two things were different from the local VM:
+
+- An EC2 server doesn't have its public address on its own network interface. The tunnel used to
+  forward to the address SSH connects to, which would not work here, so now it asks the node for its own.
+- The check for leftovers first looked for tags, and right after the first `cloud-down` it reported a
+  disk that no longer existed. AWS goes on listing the tags of deleted things for a while, so the check
+  asks for the resources themselves.
+
+It is one server with k3s and not EKS. EKS would take the control plane off my hands, but it is billed
+by the hour on its own and would replace the Ansible part instead of reusing it. For real traffic I
+would want several nodes in different zones and a managed database, cause here one lost server takes
+everything with it.
 
 ## CI
 
