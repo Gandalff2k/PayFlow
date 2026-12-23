@@ -12,6 +12,10 @@ knows if the card was charged, an event lost between the database and Kafka, the
 twice, a replica killed in the middle of a charge. Each of them is reproduced by a test or an
 experiment, and the numbers below come from those runs.
 
+It runs on Kubernetes and installs itself from git: Terraform makes the machine, Ansible turns it into
+a k3s node and Argo CD does the rest. From nothing in AWS to a passed end-to-end test took 6.5 minutes
+([how](#deploy)).
+
 Banks, merchants and customers are simulated, so only test card numbers ever get into the system.
 
 ![PayFlow architecture](assets/architecture.drawio.svg)
