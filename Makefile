@@ -1,7 +1,7 @@
 COMPOSE := docker compose -f deploy/compose/compose.yaml
 
 .PHONY: build lint test test-integration test-integration-pgbouncer gitops-seal gitops-up up down clean logs smoke proto demo demo-stop fraud-report invariants load chaos chaos-up \
-	k8s-tools k8s-up k8s-down k8s-lint tf-lint ansible-lint vm-up vm-tunnel vm-down k8s-smoke k8s-experiment k8s-load
+	k8s-tools k8s-up k8s-down k8s-lint tf-lint ansible-lint vm-up vm-tunnel vm-down cloud-up cloud-down k8s-smoke k8s-experiment k8s-load
 
 build:
 	go build ./...
@@ -137,3 +137,10 @@ vm-tunnel:
 
 vm-down:
 	./scripts/vm-down.sh
+
+# The same on an EC2 server, billed until cloud-down. Both show Terraform's plan and wait for a yes.
+cloud-up:
+	./scripts/cloud-up.sh
+
+cloud-down:
+	./scripts/cloud-down.sh

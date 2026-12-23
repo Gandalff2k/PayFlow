@@ -3,5 +3,5 @@
 image:
   registry: ghcr.io/gandalff2k
   namePrefix: payflow-
-  tag: sha-40576a8
+  tag: sha-743bcda
   pullSecrets: [ghcr-pull]
