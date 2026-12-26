@@ -40,6 +40,8 @@ clients, never another service's code.
 
 ## How a payment works
 
+![On a decline the payment moves to another bank; on a timeout PayFlow asks the bank what happened instead of charging again](assets/payment-flow.svg)
+
 The merchant calls `POST /v1/payments` with an `Idempotency-Key`. The key is written to Postgres
 and committed before anything else happens, so the same key with the same body gets the stored
 response back, a different body gets 422 and a request that is still running gets 409. It is
