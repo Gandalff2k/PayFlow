@@ -10,8 +10,10 @@ linters:
   enable:
     - bodyclose
     - contextcheck
+    - depguard
     - errcheck
     - errorlint
+    - forbidigo
     - gocritic
     - gosec
     - govet
@@ -22,6 +24,53 @@ linters:
     - staticcheck
     - unused
   settings:
+    # One rule per owner: only the service itself imports its internal package.
+    depguard:
+      rules:
+        antifraud:
+          files: ["!**/internal/antifraud/**", "!**/cmd/antifraud/**"]
+          deny:
+            - {pkg: github.com/Gandalff2k/PayFlow/internal/antifraud, desc: "a service is reached through its API or events, not its package"}
+        billing:
+          files: ["!**/internal/billing/**", "!**/cmd/billing/**"]
+          deny:
+            - {pkg: github.com/Gandalff2k/PayFlow/internal/billing, desc: "a service is reached through its API or events, not its package"}
+        disputes:
+          files: ["!**/internal/disputes/**", "!**/cmd/disputes/**"]
+          deny:
+            - {pkg: github.com/Gandalff2k/PayFlow/internal/disputes, desc: "a service is reached through its API or events, not its package"}
+        ledger:
+          files: ["!**/internal/ledger/**", "!**/cmd/ledger/**"]
+          deny:
+            - {pkg: github.com/Gandalff2k/PayFlow/internal/ledger, desc: "a service is reached through its API or events, not its package"}
+        payments:
+          files: ["!**/internal/payments/**", "!**/cmd/payments/**"]
+          deny:
+            - {pkg: github.com/Gandalff2k/PayFlow/internal/payments, desc: "a service is reached through its API or events, not its package"}
+        settlement:
+          files: ["!**/internal/settlement/**", "!**/cmd/settlement/**"]
+          deny:
+            - {pkg: github.com/Gandalff2k/PayFlow/internal/settlement, desc: "a service is reached through its API or events, not its package"}
+        vault:
+          files: ["!**/internal/vault/**", "!**/cmd/vault/**"]
+          deny:
+            - {pkg: github.com/Gandalff2k/PayFlow/internal/vault, desc: "a service is reached through its API or events, not its package"}
+        webhooks:
+          files: ["!**/internal/webhooks/**", "!**/cmd/webhooks/**"]
+          deny:
+            - {pkg: github.com/Gandalff2k/PayFlow/internal/webhooks, desc: "a service is reached through its API or events, not its package"}
+        banksim:
+          files: ["!$test", "!**/internal/banksim/**", "!**/cmd/bank-sim/**", "!**/internal/invariants/**"]
+          deny:
+            - {pkg: github.com/Gandalff2k/PayFlow/internal/banksim, desc: "a simulator is for tests only"}
+        merchantsim:
+          files: ["!$test", "!**/internal/merchantsim/**", "!**/cmd/merchant-sim/**"]
+          deny:
+            - {pkg: github.com/Gandalff2k/PayFlow/internal/merchantsim, desc: "a simulator is for tests only"}
+    forbidigo:
+      forbid:
+        - pattern: ^float(32|64)$
+          msg: money is int64 minor units (internal/platform/money)
     govet:
       enable-all: true
       disable:
@@ -39,6 +88,11 @@ linters:
         - name: superfluous-else
         - name: unreachable-code
         - name: redefines-builtin-id
+  exclusions:
+    rules:
+      # Floats are fine in metrics and rates, so only the packages that compute money are checked.
+      - linters: [forbidigo]
+        path-except: ^internal/(platform/money|ledger|payments/domain|billing/domain|disputes/domain|settlement/file)/
 
 formatters:
   enable:
